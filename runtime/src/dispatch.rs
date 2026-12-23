@@ -1322,17 +1322,29 @@ pub unsafe extern "C" fn gow_trace_enter(cpu: *mut GowCpu, rva: u32) {
     // returning low offsets (0x10, 0x3ff660) in the singleton factory,
     // which corrupts every object built on it. Log pool identity/bounds
     // and pool creation f_40bbe0(base,size,name,...) to find the bad pool.
-    if (rva == 0x40bf10 || rva == 0x40bbe0)
+    if (rva == 0x40bf10 || rva == 0x40bbe0 || rva == 0x40b640 || rva == 0x40b480 || rva == 0x4afb50 || rva == 0x9a8e90 || rva == 0x4ae0d0)
         && std::env::var_os("GOW_POOLTRACE").is_some()
     {
         static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        if n < 400 {
+        if n < 3000 {
             let (rcx, rdx, r8) = (c.gpr.rcx, c.gpr.rdx, c.gpr.r8);
             let rd = |a: u64| -> u64 {
                 if plausible_mem(a, 8) { *(a as *const u64) } else { 0 }
             };
-            if rva == 0x40bbe0 {
+            if rva == 0x40b640 {
+                crate::glog!("[gow.pool] free pool=0x{rcx:x} ptr=0x{rdx:x} rsp=0x{:x} trace={}", c.gpr.rsp, format_trace(c));
+            } else if rva == 0x40b480 || rva == 0x4afb50 || rva == 0x9a8e90 {
+                crate::glog!("[gow.pool] alloc-top pool=0x{rcx:x} size=0x{rdx:x} align=0x{r8:x} rsp=0x{:x}", c.gpr.rsp);
+            } else if rva == 0x4ae0d0 {
+                // f_4ae0d0(pool?, desc?) — log args and *arg derefs; the
+                // poisoned descriptor insertion has *desc < 0x10000.
+                let d0 = rd(rcx);
+                let d1 = rd(rdx);
+                if (1..0x10000).contains(&d1) {
+                    crate::glog!("[gow.pool] INSERT-LOW rcx=0x{rcx:x} *rcx=0x{d0:x} rdx=0x{rdx:x} *rdx=0x{d1:x} r8=0x{r8:x} rsp=0x{:x} trace={}", c.gpr.rsp, format_trace(c));
+                }
+            } else if rva == 0x40bbe0 {
                 let name = if plausible_mem(r8, 1) {
                     let mut s = String::new();
                     let mut p = r8 as *const u8;

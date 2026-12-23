@@ -30,6 +30,12 @@ pub struct SyncObjects {
     /// behind the address is never interpreted, so the engine can initialise
     /// / zero it however it likes.
     cvs: Mutex<HashMap<u64, Arc<(Mutex<u64>, Condvar)>>>,
+    /// Guest SRWLock / CRITICAL_SECTION by guest address. These were
+    /// no-ops, so concurrent guest threads raced inside the engine's
+    /// allocator (pool lock at pool+0x40, descriptor/hash locks) and a
+    /// poisoned free-list descriptor made every later alloc return a
+    /// low offset. State: (exclusive owner tid, recursion, shared count).
+    guest_locks: Mutex<HashMap<u64, Arc<(Mutex<(u64, u32, u32)>, Condvar)>>>,
 }
 
 impl SyncObjects {
@@ -40,6 +46,7 @@ impl SyncObjects {
             events: Mutex::new(HashMap::new()),
             semas: Mutex::new(HashMap::new()),
             cvs: Mutex::new(HashMap::new()),
+            guest_locks: Mutex::new(HashMap::new()),
         }
     }
     pub fn create_mutex(&self) -> u64 {
@@ -105,6 +112,115 @@ impl SyncObjects {
             g = ng;
         }
         true
+    }
+    fn guest_lock(&self, addr: u64) -> Arc<(Mutex<(u64, u32, u32)>, Condvar)> {
+        let mut m = self.guest_locks.lock().unwrap();
+        m.entry(addr)
+            .or_insert_with(|| Arc::new((Mutex::new((0, 0, 0)), Condvar::new())))
+            .clone()
+    }
+    /// Acquire a guest SRWLock (exclusive/shared) or CRITICAL_SECTION
+    /// (exclusive, recursive) at `addr`, blocking like Windows.
+    pub fn lock_acquire(&self, addr: u64, exclusive: bool) {
+        if addr == 0 { return; }
+        let me = current_tid();
+        let l = self.guest_lock(addr);
+        let (lock, cv) = &*l;
+        let mut st = lock.lock().unwrap();
+        loop {
+            if exclusive {
+                if st.0 == 0 && st.2 == 0 {
+                    st.0 = me;
+                    st.1 = 1;
+                    return;
+                }
+                if st.0 == me {
+                    st.1 += 1;
+                    return;
+                }
+            } else if st.0 == 0 || st.0 == me {
+                st.2 += 1;
+                return;
+            }
+            st = cv.wait(st).unwrap();
+        }
+    }
+    pub fn lock_release(&self, addr: u64, exclusive: bool) {
+        if addr == 0 { return; }
+        let me = current_tid();
+        let l = self.guest_lock(addr);
+        let (lock, cv) = &*l;
+        let mut st = lock.lock().unwrap();
+        if exclusive {
+            if st.0 == me {
+                st.1 = st.1.saturating_sub(1);
+                if st.1 == 0 {
+                    st.0 = 0;
+                }
+            } else if st.0 != 0 {
+                // Release by non-owner: Windows would corrupt; just clear
+                // so a mismatched pair cannot wedge the boot forever.
+                st.0 = 0;
+                st.1 = 0;
+            }
+        } else {
+            st.2 = st.2.saturating_sub(1);
+        }
+        cv.notify_all();
+    }
+    pub fn lock_try(&self, addr: u64, exclusive: bool) -> bool {
+        if addr == 0 { return true; }
+        let me = current_tid();
+        let l = self.guest_lock(addr);
+        let (lock, _cv) = &*l;
+        let mut st = lock.lock().unwrap();
+        if exclusive {
+            if st.0 == 0 && st.2 == 0 {
+                st.0 = me;
+                st.1 = 1;
+                true
+            } else if st.0 == me {
+                st.1 += 1;
+                true
+            } else {
+                false
+            }
+        } else if st.0 == 0 || st.0 == me {
+            st.2 += 1;
+            true
+        } else {
+            false
+        }
+    }
+    /// SleepConditionVariableCS/SRW with the lock actually released while
+    /// sleeping and reacquired before returning (Windows semantics).
+    pub fn cv_wait_release(&self, addr: u64, lock_addr: u64, timeout_ms: u64, exclusive: bool) -> bool {
+        // Release all recursion levels, remember to restore.
+        let me = current_tid();
+        let depth = {
+            let l = self.guest_lock(lock_addr);
+            let (lock, cv) = &*l;
+            let mut st = lock.lock().unwrap();
+            let d = if exclusive && st.0 == me { st.1 } else { 0 };
+            if exclusive {
+                if st.0 == me {
+                    st.0 = 0;
+                    st.1 = 0;
+                }
+            } else {
+                st.2 = st.2.saturating_sub(1);
+            }
+            cv.notify_all();
+            d
+        };
+        let woken = self.cv_wait(addr, timeout_ms);
+        self.lock_acquire(lock_addr, exclusive);
+        if exclusive && depth > 1 {
+            let l = self.guest_lock(lock_addr);
+            let (lock, _cv) = &*l;
+            lock.lock().unwrap().1 = depth;
+        }
+        woken
     }
     /// WakeConditionVariable / WakeAllConditionVariable: bump the generation
     /// and notify. Both use notify_all: a wake-one that races with a new
@@ -377,4 +493,14 @@ mod tests {
             "create blocked behind waiter for {:?}", start.elapsed());
         assert!(!waiter.join().unwrap());
     }
+}
+
+
+fn current_tid() -> u64 {
+    use std::sync::atomic::AtomicU64;
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    thread_local! {
+        static TID: u64 = NEXT.fetch_add(1, Ordering::Relaxed);
+    }
+    TID.with(|t| *t)
 }

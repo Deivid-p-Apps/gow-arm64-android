@@ -265,15 +265,32 @@ impl ImportResolver {
                 if okp(a0, 8) { *(a0 as *mut u64) = 0; }
                 true
             }
-            ("kernel32.dll", "EnterCriticalSection") | ("kernel32.dll", "LeaveCriticalSection")
-            | ("kernel32.dll", "DeleteCriticalSection") => true,
+            ("kernel32.dll", "EnterCriticalSection") => { self.sync.lock_acquire(a0, true); true }
+            ("kernel32.dll", "LeaveCriticalSection") => { self.sync.lock_release(a0, true); true }
+            ("kernel32.dll", "TryEnterCriticalSection") => {
+                c.gpr.rax = if self.sync.lock_try(a0, true) { 1 } else { 0 };
+                true
+            }
+            ("kernel32.dll", "DeleteCriticalSection") => true,
             ("kernel32.dll", "InitializeSRWLock") => {
                 // SRW locks are advisory in this port: zero the 8-byte lock.
                 if okp(a0, 8) { *(a0 as *mut u64) = 0; }
                 true
             }
-            ("kernel32.dll", "AcquireSRWLockExclusive") | ("kernel32.dll", "ReleaseSRWLockExclusive")
-            | ("kernel32.dll", "AcquireSRWLockShared") | ("kernel32.dll", "ReleaseSRWLockShared") => true,
+            // Real locks keyed by guest address (threads.rs): the no-op
+            // version let guest threads race inside the engine allocator.
+            ("kernel32.dll", "AcquireSRWLockExclusive") => { self.sync.lock_acquire(a0, true); true }
+            ("kernel32.dll", "ReleaseSRWLockExclusive") => { self.sync.lock_release(a0, true); true }
+            ("kernel32.dll", "AcquireSRWLockShared") => { self.sync.lock_acquire(a0, false); true }
+            ("kernel32.dll", "ReleaseSRWLockShared") => { self.sync.lock_release(a0, false); true }
+            ("kernel32.dll", "TryAcquireSRWLockExclusive") => {
+                c.gpr.rax = if self.sync.lock_try(a0, true) { 1 } else { 0 };
+                true
+            }
+            ("kernel32.dll", "TryAcquireSRWLockShared") => {
+                c.gpr.rax = if self.sync.lock_try(a0, false) { 1 } else { 0 };
+                true
+            }
             // --- Condition variables (kernel32 + the api-ms-win-core-synch
             // set the CRT resolves through GetProcAddress). Keyed by the guest
             // address of the CONDITION_VARIABLE; wakes bump a generation
@@ -287,9 +304,10 @@ impl ImportResolver {
             ("kernel32.dll", "SleepConditionVariableCS") | ("kernel32.dll", "SleepConditionVariableSRW")
             | ("api-ms-win-core-synch-l1-2-0.dll", "SleepConditionVariableCS")
             | ("api-ms-win-core-synch-l1-2-0.dll", "SleepConditionVariableSRW") => {
-                // (pcv, pcs/psrw, dwMilliseconds): timeout in R8. Our critical
-                // sections/SRW locks are no-ops, so only the CV matters.
-                let woken = self.sync.cv_wait(a0, a2);
+                // (pcv, pcs/psrw, dwMilliseconds[, flags]): release the
+                // lock while sleeping, reacquire before returning.
+                let exclusive = func.contains("CS") || a3 == 0;
+                let woken = self.sync.cv_wait_release(a0, a1, a2, exclusive);
                 c.gpr.rax = if woken { 1 } else { 0 };
                 true
             }

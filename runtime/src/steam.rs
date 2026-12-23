@@ -16,7 +16,24 @@ fn fake_interface() -> u64 {
     *OBJ.get_or_init(|| {
         // Guest pattern: rcx=[rax]; rax=[rcx]; call [rax+0x10] — i.e.
         // return -> ptr to interface -> vtable. Two levels of indirection.
-        let vtable = crate::hostcall::build_vtable(&[], 64);
+        // Slot 4 is ISteamApps::GetCurrentGameLanguage in the boot path
+        // (RVA 0x4252bb): the game strcmp's the return against its language
+        // table. The generic COM notimpl thunk returned E_NOTIMPL
+        // (0x80004001) and the game dereferenced it as char*. Return a
+        // real guest-readable "english" string; other slots return 0
+        // (Steam methods return values/pointers, not HRESULTs).
+        let zero = crate::hostcall::register(|cpu| unsafe {
+            (*cpu).gpr.rax = 0;
+        });
+        let lang = crate::hostcall::register(|cpu| unsafe {
+            static LANG: &[u8] = b"english\0";
+            (*cpu).gpr.rax = LANG.as_ptr() as u64;
+        });
+        let mut vt = vec![zero; 64];
+        vt[4] = lang;
+        let boxed = vt.into_boxed_slice();
+        let vtable = boxed.as_ptr() as u64;
+        std::mem::forget(boxed);
         let obj = Box::new([vtable; 8]);
         let obj_ptr = obj.as_ptr() as u64;
         std::mem::forget(obj);
