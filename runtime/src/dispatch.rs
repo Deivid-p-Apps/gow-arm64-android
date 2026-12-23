@@ -834,6 +834,34 @@ pub unsafe extern "C" fn gow_store128(cpu: *mut GowCpu, addr: u64, v: *const u8)
     std::ptr::copy_nonoverlapping(v, addr as *mut u8, 16);
 }
 
+
+/// Real memory width of the SSE move at c.rip. The lifter emits the same
+/// 16-byte gow_load/store_xmm for packed moves AND scalar movss/movsd;
+/// a 16-byte movss store stomps the neighbouring field/GS cookie (proven:
+/// f_44d040 cookie overwritten by xmm high lanes). Decode the opcode at
+/// rip (generated code sets rip before each instruction): F3 0F 10/11 =
+/// movss (4), F2 0F 10/11 = movsd (8), else packed (16).
+unsafe fn xmm_mem_width(c: &GowCpu) -> u64 {
+    if c.rip < c.image_base || c.rip + 4 > c.image_base + c.image_size {
+        return 16;
+    }
+    let b = std::slice::from_raw_parts(c.rip as *const u8, 4);
+    let (mut i, mut pfx) = (0usize, 0u8);
+    loop {
+        match b[i] {
+            0x66 | 0xf2 | 0xf3 => { pfx = b[i]; i += 1; }
+            0x40..=0x4f => i += 1,
+            _ => break,
+        }
+        if i > 2 { return 16; }
+    }
+    if b[i] == 0x0f && (b[i + 1] == 0x10 || b[i + 1] == 0x11) {
+        match pfx { 0xf3 => 4, 0xf2 => 8, _ => 16 }
+    } else {
+        16
+    }
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn gow_load_xmm(cpu: *mut GowCpu, reg: u32, addr: u64) {
     let c = &mut *cpu;
@@ -843,8 +871,15 @@ pub unsafe extern "C" fn gow_load_xmm(cpu: *mut GowCpu, reg: u32, addr: u64) {
         c.xmm[reg as usize] = Xmm([0, 0]);
         return;
     }
-    c.xmm[reg as usize].0[0] = (addr as *const u64).read_unaligned();
-    c.xmm[reg as usize].0[1] = (addr as *const u64).add(1).read_unaligned();
+    match xmm_mem_width(c) {
+        // Scalar load: low lane only, rest zeroed (real movss/movsd).
+        4 => c.xmm[reg as usize] = Xmm([(addr as *const u32).read_unaligned() as u64, 0]),
+        8 => c.xmm[reg as usize] = Xmm([(addr as *const u64).read_unaligned(), 0]),
+        _ => {
+            c.xmm[reg as usize].0[0] = (addr as *const u64).read_unaligned();
+            c.xmm[reg as usize].0[1] = (addr as *const u64).add(1).read_unaligned();
+        }
+    }
 }
 #[no_mangle]
 pub unsafe extern "C" fn gow_store_xmm(cpu: *mut GowCpu, reg: u32, addr: u64) {
@@ -859,8 +894,14 @@ pub unsafe extern "C" fn gow_store_xmm(cpu: *mut GowCpu, reg: u32, addr: u64) {
         );
         return;
     }
-    (addr as *mut u64).write_unaligned(c.xmm[reg as usize].0[0]);
-    (addr as *mut u64).add(1).write_unaligned(c.xmm[reg as usize].0[1]);
+    match xmm_mem_width(c) {
+        4 => (addr as *mut u32).write_unaligned(c.xmm[reg as usize].0[0] as u32),
+        8 => (addr as *mut u64).write_unaligned(c.xmm[reg as usize].0[0]),
+        _ => {
+            (addr as *mut u64).write_unaligned(c.xmm[reg as usize].0[0]);
+            (addr as *mut u64).add(1).write_unaligned(c.xmm[reg as usize].0[1]);
+        }
+    }
 }
 
 /// Very loose check that an address range is plausibly writable: it must be in
@@ -1003,7 +1044,16 @@ pub unsafe extern "C" fn gow_push64(cpu: *mut GowCpu, v: u64) {
 #[no_mangle]
 pub unsafe extern "C" fn gow_xmm_movaps(cpu: *mut GowCpu, dst: i32, src: i32) {
     let c = &mut *cpu;
-    c.xmm[dst as usize] = c.xmm[src as usize];
+    // Also serves movss/movsd reg-reg: merge only the low lane, preserve
+    // the rest of dst (real scalar semantics).
+    match xmm_mem_width(c) {
+        4 => {
+            let lo = c.xmm[src as usize].0[0] as u32 as u64;
+            c.xmm[dst as usize].0[0] = (c.xmm[dst as usize].0[0] & !0xffff_ffff) | lo;
+        }
+        8 => c.xmm[dst as usize].0[0] = c.xmm[src as usize].0[0],
+        _ => c.xmm[dst as usize] = c.xmm[src as usize],
+    }
 }
 #[no_mangle]
 pub unsafe extern "C" fn gow_xmm_pxor(cpu: *mut GowCpu, dst: i32, src: i32) {

@@ -371,3 +371,13 @@ Texture::init (regs 0x20), getSizeAlign linear (mips/slices/cubemap/BC,
 align 256), initAs*, DataFormat build/getters e os out-params do
 GpuAddress. Resultado: sem TerminateProcess, sem INSERT-LOW, boot passa
 do factory e entra em carregamento (sample 0x40358b contando, calls_missed=1).
+
+## D048 — movss/movsd escalar com largura real; DEVMODEA 156B
+Dois pisões de cookie GS: (1) EnumDisplaySettings escrevia 220B (DEVMODEW)
+no buffer DEVMODEA de 156B de f_403440, zerando cookie/xmm; offsets de
+campo também errados (corretos A: bits+104 w+108 h+112 freq+120).
+(2) movss/movsd gerados como load/store xmm de 16B: em f_44d040 o store
+escalar pisava o cookie e o count da config (alloc 0xc0000040 NULL).
+Runtime decodifica o opcode em rip (F3=movss 4B, F2=movsd 8B) em
+gow_load/store_xmm e gow_xmm_movaps; lifter deve emitir largura explícita
+na próxima regeneração.

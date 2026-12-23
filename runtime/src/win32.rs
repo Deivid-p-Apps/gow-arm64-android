@@ -632,9 +632,9 @@ impl ImportResolver {
                     // __report_securityfailure abort. Respect dmSize.
                     let wide = func.ends_with('W');
                     let (size, bits, pw, ph, freq) = if wide {
-                        (220u64, 176u64, 180u64, 184u64, 192u64)
+                        (220u64, 168u64, 172u64, 176u64, 184u64)
                     } else {
-                        (156u64, 112u64, 116u64, 120u64, 128u64)
+                        (156u64, 104u64, 108u64, 112u64, 120u64)
                     };
                     if okp(a2, size) {
                         std::ptr::write_bytes(a2 as *mut u8, 0, size as usize);
