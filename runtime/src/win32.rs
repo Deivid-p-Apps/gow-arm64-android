@@ -769,6 +769,24 @@ impl ImportResolver {
                 c.gpr.rax = heap_alloc_raw(a0 as usize, 0x10, false) as u64;
                 true
             }
+            ("bink2w64.dll", "BinkUtilMalloc") => {
+                // No handler existed: rax kept cookie^rsp, guest used it as
+                // the D3D11 resource struct pointer (wild out-pointers).
+                c.gpr.rax = heap_alloc_raw(a0 as usize, 0x10, false) as u64;
+                true
+            }
+            ("bink2w64.dll", "BinkUtilFree") => {
+                if a0 != 0 { host_free(a0 as *mut u8); }
+                c.gpr.rax = 0;
+                true
+            }
+            ("bink2w64.dll", _) => {
+                // Bink video not implemented: honest 0/NULL (BinkOpen fails,
+                // guest skips movie) instead of residual rax garbage.
+                crate::glog!("[gow.bink] {func} -> 0 (not implemented)");
+                c.gpr.rax = 0;
+                true
+            }
             ("kernel32.dll", "HeapReAlloc") => {
                 // HeapReAlloc(hHeap, dwFlags, lpMem, dwBytes). The old code copied
                 // `dwBytes` from the old block regardless of its real size — a

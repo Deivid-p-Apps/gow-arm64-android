@@ -1483,7 +1483,14 @@ pub unsafe extern "C" fn gow_trace_enter(cpu: *mut GowCpu, rva: u32) {
                 crate::glog!("[gow.pool] create base=0x{rcx:x} size=0x{rdx:x} name={name:?} rsp=0x{:x}", c.gpr.rsp);
             } else {
                 let (lo, hi, flags) = (rd(rcx + 0x48), rd(rcx + 0x50), rd(rcx + 0x58));
-                crate::glog!("[gow.pool] alloc pool=0x{rcx:x} size=0x{rdx:x} align=0x{r8:x} bounds=[0x{lo:x},0x{hi:x}) flags=0x{flags:x} rsp=0x{:x}", c.gpr.rsp);
+                // LUT spin: f_40bf10 returned 1 (pool fn-ptr miss leaving
+                // rax=flags bit). Log fn-ptr + TLS pool index/ctx.
+                let slot0 = if c.teb != 0 { rd(rd(c.teb + 0x58)) } else { 0 };
+                crate::glog!("[gow.pool] alloc rva=0x{rva:x} pool=0x{rcx:x} size=0x{rdx:x} align=0x{r8:x} bounds=[0x{lo:x},0x{hi:x}) flags=0x{flags:x} fn60=0x{:x} tls_idx={} tls_ctx=0x{:x} rsp=0x{:x}",
+                    rd(rcx + 0x60),
+                    if slot0 != 0 { rd(slot0 + 0xc) as u32 as i32 } else { -999 },
+                    if slot0 != 0 { rd(slot0 + 0x18) } else { 0 },
+                    c.gpr.rsp);
             }
         }
     }
