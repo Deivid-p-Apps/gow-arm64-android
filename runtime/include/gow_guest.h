@@ -68,6 +68,7 @@ void     gow_xmm_pshufd(GowCpu* cpu, int dst, int src, uint32_t imm);
 void     gow_xmm_pmovmskb(GowCpu* cpu, int dst, int src);
 uint64_t gow_imul64(GowCpu* cpu, uint64_t a, uint64_t b, uint32_t size_bits);
 void     gow_mul_rax_rdx(GowCpu* cpu, uint64_t b, uint32_t size_bits);
+void     gow_imul_rax_rdx(GowCpu* cpu, uint64_t b, uint32_t size_bits);
 void     gow_div_rax_rdx(GowCpu* cpu, uint64_t b, uint32_t size_bits, uint32_t signed_);
 int64_t  gow_div_sse(GowCpu* cpu, int64_t a, int64_t b);
 uint64_t gow_popfq(GowCpu* cpu);

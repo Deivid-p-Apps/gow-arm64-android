@@ -358,6 +358,8 @@ pub unsafe fn call(cpu: *mut GowCpu, func: &str) -> bool {
         // is correct (no env vars set); the conversions must not leave RAX as
         // garbage.
         "getenv" | "_wgetenv" => 0,
+        "tolower" => if (b'A' as u64..=b'Z' as u64).contains(&a0) { a0 + 32 } else { a0 },
+        "toupper" => if (b'a' as u64..=b'z' as u64).contains(&a0) { a0 - 32 } else { a0 },
         // C signatures: wcstombs(char* dst, const wchar_t* src, size_t n)
         // and mbstowcs(wchar_t* dst, const char* src, size_t n) — dst is a0.
         // The previous handler read src from a0 and wrote to a1, corrupting

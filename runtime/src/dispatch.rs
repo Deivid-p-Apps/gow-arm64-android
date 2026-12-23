@@ -1541,6 +1541,28 @@ pub unsafe extern "C" fn gow_mul_rax_rdx(cpu: *mut GowCpu, b: u64, size_bits: u3
     let _ = size_bits;
 }
 
+/// One-operand IMUL: RDX:RAX = RAX * operand (signed). The lifter used to
+/// emit `operand * 0` into the operand register for this form.
+#[no_mangle]
+pub unsafe extern "C" fn gow_imul_rax_rdx(cpu: *mut GowCpu, b: u64, size_bits: u32) {
+    let c = &mut *cpu;
+    let bits = size_bits.clamp(8, 64);
+    let sext = |v: u64| -> i128 {
+        if bits == 64 { v as i64 as i128 }
+        else { (((v << (64 - bits)) as i64) >> (64 - bits)) as i128 }
+    };
+    let p = sext(c.gpr.rax) * sext(b);
+    if bits == 8 {
+        c.gpr.rax = (c.gpr.rax & !0xffff) | ((p as u64) & 0xffff);
+    } else {
+        c.gpr.rax = p as u64;
+        c.gpr.rdx = (p >> 64) as u64;
+    }
+    c.flags &= !(CF | OF);
+    let lo = sext(p as u64);
+    if p != lo { c.flags |= CF | OF; }
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn gow_div_rax_rdx(cpu: *mut GowCpu, b: u64, size_bits: u32, signed_: u32) {
     let c = &mut *cpu;

@@ -1221,6 +1221,82 @@ impl ImportResolver {
                     _ => { c.gpr.rax = 0x8000_4005; true }
                 }
             }
+            // --- CRT stdio on the FileTable (fopen was unimplemented; the
+            // Async FileIO init opens exec\configuration.pcpath with it).
+            // FILE* is the opaque FileTable handle id.
+            (dll, "fopen") | (dll, "_wfopen") if dll.starts_with("api-ms-win-crt-") => {
+                let wide = func == "_wfopen";
+                let name = read_cstr(a0, wide);
+                let mode = read_cstr(a1, wide);
+                let (access, disp) = stdio_mode(&mode);
+                let h = if name.is_empty() { crate::fileio::INVALID_HANDLE } else { self.files.create(&name, access, disp) };
+                crate::glog!("[gow.stdio] fopen({name:?}, {mode:?}) -> {h:#x}");
+                c.gpr.rax = if h == crate::fileio::INVALID_HANDLE { 0 } else { h };
+                true
+            }
+            (dll, "fopen_s") | (dll, "_wfopen_s") if dll.starts_with("api-ms-win-crt-") => {
+                // fopen_s(FILE** pFile, const char* name, const char* mode)
+                let wide = func == "_wfopen_s";
+                let name = read_cstr(a1, wide);
+                let mode = read_cstr(a2, wide);
+                let (access, disp) = stdio_mode(&mode);
+                let h = self.files.create(&name, access, disp);
+                let ok = h != crate::fileio::INVALID_HANDLE;
+                if okp(a0, 8) { *(a0 as *mut u64) = if ok { h } else { 0 }; }
+                c.gpr.rax = if ok { 0 } else { 2 }; // errno ENOENT-ish
+                true
+            }
+            (dll, "fclose") if dll.starts_with("api-ms-win-crt-") => {
+                c.gpr.rax = if self.files.close(a0) { 0 } else { u64::MAX };
+                true
+            }
+            (dll, "fread") if dll.starts_with("api-ms-win-crt-") => {
+                // fread(buf, size, count, FILE*)
+                let total = (a1.saturating_mul(a2) as usize).min(64 * 1024 * 1024);
+                let mut buf = vec![0u8; total];
+                let n = self.files.read(a3, &mut buf) as usize;
+                if n > 0 && okp(a0, n as u64) {
+                    std::ptr::copy_nonoverlapping(buf.as_ptr(), a0 as *mut u8, n);
+                }
+                c.gpr.rax = if a1 == 0 { 0 } else { (n as u64) / a1 };
+                true
+            }
+            (dll, "fwrite") if dll.starts_with("api-ms-win-crt-") => {
+                let total = (a1.saturating_mul(a2) as usize).min(64 * 1024 * 1024);
+                let n = if total > 0 && okp(a0, total as u64) {
+                    self.files.write(a3, std::slice::from_raw_parts(a0 as *const u8, total))
+                } else { 0 };
+                c.gpr.rax = if a1 == 0 { 0 } else { (n as u64) / a1 };
+                true
+            }
+            (dll, "fseek") | (dll, "_fseeki64") if dll.starts_with("api-ms-win-crt-") => {
+                self.files.seek(a0, a1 as i64, a2 as u32);
+                c.gpr.rax = 0;
+                true
+            }
+            (dll, "ftell") | (dll, "_ftelli64") if dll.starts_with("api-ms-win-crt-") => {
+                c.gpr.rax = self.files.seek(a0, 0, 1);
+                true
+            }
+            (dll, "feof") | (dll, "fflush") | (dll, "ferror") if dll.starts_with("api-ms-win-crt-") => {
+                c.gpr.rax = 0;
+                true
+            }
+            (dll, "fgets") if dll.starts_with("api-ms-win-crt-") => {
+                // fgets(buf, n, FILE*): read up to n-1, stop after newline.
+                let cap = (a1 as usize).min(1024 * 1024);
+                if cap == 0 || !okp(a0, cap as u64) { c.gpr.rax = 0; return true; }
+                let mut buf = vec![0u8; cap - 1];
+                let pos = self.files.seek(a2, 0, 1);
+                let n = self.files.read(a2, &mut buf) as usize;
+                if n == 0 { c.gpr.rax = 0; return true; }
+                let take = buf[..n].iter().position(|&b| b == b'\n').map(|i| i + 1).unwrap_or(n);
+                std::ptr::copy_nonoverlapping(buf.as_ptr(), a0 as *mut u8, take);
+                *((a0 + take as u64) as *mut u8) = 0;
+                if take < n { self.files.seek(a2, (pos + take as u64) as i64, 0); }
+                c.gpr.rax = a0;
+                true
+            }
             (dll, _) if dll.starts_with("api-ms-win-crt-") || dll == "msvcp140.dll"
                 || dll == "vcruntime140.dll" || dll == "ucrtbase.dll" => {
                 if crate::crt::call(cpu, &func) { true } else {
@@ -1569,6 +1645,19 @@ fn empty_env_block(wide: bool) -> u64 {
             std::mem::forget(b);
             p
         })
+    }
+}
+
+/// Map a CRT fopen mode to (GENERIC access, creation disposition) for
+/// FileTable::create. Constants mirror fileio.rs.
+fn stdio_mode(mode: &str) -> (u32, u32) {
+    const GENERIC_READ: u32 = 0x8000_0000;
+    const GENERIC_WRITE: u32 = 0x4000_0000;
+    let plus = mode.contains('+');
+    match mode.chars().next().unwrap_or('r') {
+        'w' => (GENERIC_WRITE | if plus { GENERIC_READ } else { 0 }, 2), // CREATE_ALWAYS
+        'a' => (GENERIC_WRITE | if plus { GENERIC_READ } else { 0 }, 4), // OPEN_ALWAYS
+        _ => (GENERIC_READ | if plus { GENERIC_WRITE } else { 0 }, 3),   // OPEN_EXISTING
     }
 }
 

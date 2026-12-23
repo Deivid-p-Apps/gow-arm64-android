@@ -981,6 +981,15 @@ fn emit(c: &mut String, insn: &Instruction, image_base: u64, iat: &std::collecti
 
     // --- more integer ops ---
     match m {
+        Imul if insn.op_count() == 1 => {
+            // One-operand IMUL: RDX:RAX = RAX * operand (signed). Falling
+            // into the 2-operand path emitted `operand * 0` into the
+            // operand, zeroing hash keys (boot loop at 0x4af187).
+            let b = operand_read(insn, 0, image_base).unwrap_or_else(|| "0".into());
+            let w = if insn.op0_kind() == OpKind::Memory { mem_size(insn) * 8 } else { gpr_width(reg_at(insn, 0)) };
+            writeln!(c, "  gow_imul_rax_rdx(cpu, {b}, {w});")?;
+            return Ok(false);
+        }
         Imul => {
             // 2- or 3-operand integer multiply
             let dst = insn.op0_kind();

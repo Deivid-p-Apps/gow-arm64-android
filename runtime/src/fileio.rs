@@ -77,6 +77,17 @@ impl FileTable {
     /// Translate a Windows path into a host path under the game directory.
     pub fn translate(&self, win_path: &str) -> PathBuf {
         let mut p = win_path.replace('\\', "/");
+        // A host absolute path under the game dir (GetModuleFileNameW
+        // returns one; the game appends exec\\... and hands it back):
+        // strip the game-dir prefix instead of nesting it.
+        let gd = self.game_dir.to_string_lossy().replace('\\', "/");
+        if let Some(rest) = p.strip_prefix(&format!("{gd}/")) {
+            return self.game_dir.join(rest);
+        }
+        // .../GodOfWar/<rest> from any root: anchor at GodOfWar/.
+        if let Some(idx) = p.find("/GodOfWar/") {
+            return self.game_dir.join(&p[idx + 1..]);
+        }
         // Strip a drive letter (C: etc.) and any leading slashes.
         if p.len() >= 2 && p.as_bytes()[1] == b':' {
             p = p[2..].to_string();
