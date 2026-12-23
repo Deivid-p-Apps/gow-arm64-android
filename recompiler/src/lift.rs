@@ -895,10 +895,24 @@ fn emit(c: &mut String, insn: &Instruction, image_base: u64, iat: &std::collecti
             return Ok(false);
         }
         Xchg => {
-            let a = reg_at(insn, 0);
-            let b = reg_at(insn, 1);
-            writeln!(c, "  {{ uint64_t _t = {}; {} {} }}",
-                reg_read(a), reg_write(a, &reg_read(b)), reg_write(b, "_t"))?;
+            // XCHG reg,mem: the old code read the memory operand as a
+            // register (0) and dropped the store, so [node]=2 (Async
+            // FileIO pending state) never landed and every sync wait
+            // returned instantly with zeroed results.
+            if insn.op0_kind() == OpKind::Memory || insn.op1_kind() == OpKind::Memory {
+                let (reg_idx, mem_idx) = if insn.op0_kind() == OpKind::Memory { (1, 0) } else { (0, 1) };
+                let n = mem_size(insn);
+                let old = operand_read(insn, mem_idx, image_base).unwrap_or_else(|| "0".into());
+                let val = operand_read(insn, reg_idx, image_base).unwrap_or_else(|| "0".into());
+                writeln!(c, "  {{ uint64_t _t = {old}; gow_store(cpu, {}, {val}, {n}); {} }}",
+                    mem_expr(insn, image_base),
+                    reg_write(reg_at(insn, reg_idx), "_t"))?;
+            } else {
+                let a = reg_at(insn, 0);
+                let b = reg_at(insn, 1);
+                writeln!(c, "  {{ uint64_t _t = {}; {} {} }}",
+                    reg_read(a), reg_write(a, &reg_read(b)), reg_write(b, "_t"))?;
+            }
             return Ok(false);
         }
         _ => {}

@@ -1372,6 +1372,25 @@ pub unsafe extern "C" fn gow_trace_enter(cpu: *mut GowCpu, rva: u32) {
     // returning low offsets (0x10, 0x3ff660) in the singleton factory,
     // which corrupts every object built on it. Log pool identity/bounds
     // and pool creation f_40bbe0(base,size,name,...) to find the bad pool.
+    if (rva == 0x40ea10 || rva == 0x40e030 || rva == 0x9c5940 || rva == 0x4b9ab0)
+        && std::env::var_os("GOW_FILETRACE").is_some()
+    {
+        let rdstr = |a: u64| -> String {
+            if !plausible_mem(a, 1) { return format!("<bad 0x{a:x}>"); }
+            let mut s = String::new();
+            let mut p = a as *const u8;
+            unsafe {
+                while plausible_mem(p as u64, 1) && *p != 0 && s.len() < 160 {
+                    s.push(*p as char);
+                    p = p.add(1);
+                }
+            }
+            s
+        };
+        crate::glog!("[gow.path] f_{rva:x} rcx=0x{:x}({:?}) rdx=0x{:x}({:?}) r8=0x{:x}({:?}) r9=0x{:x}({:?})",
+            c.gpr.rcx, rdstr(c.gpr.rcx), c.gpr.rdx, rdstr(c.gpr.rdx),
+            c.gpr.r8, rdstr(c.gpr.r8), c.gpr.r9, rdstr(c.gpr.r9));
+    }
     if rva == 0x3eb970 && std::env::var_os("GOW_COOKIETRACE").is_some() {
         // __security_check_cookie(rcx): log only failures with caller RA.
         let cookie = if plausible_mem(0x14105a208, 8) { *(0x14105a208 as *const u64) } else { 0 };

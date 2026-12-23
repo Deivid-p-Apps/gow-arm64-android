@@ -153,7 +153,11 @@ impl FileTable {
             TRUNCATE_EXISTING => { opts.truncate(true); }
             _ => {}
         }
-        match opts.open(&path) {
+        let r = opts.open(&path);
+        if std::env::var_os("GOW_FILETRACE").is_some() {
+            crate::glog!("[gow.file] create {win_path:?} -> {path:?} ok={}", r.is_ok());
+        }
+        match r {
             Ok(file) => {
                 let mut h = self.handles.lock().unwrap();
                 let id = self.next.fetch_add(1, Ordering::Relaxed);
