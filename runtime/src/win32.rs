@@ -287,7 +287,7 @@ impl ImportResolver {
                             } else if in_section {
                                 if let Some((k, v)) = line.split_once('=') {
                                     if k.trim().eq_ignore_ascii_case(&key) {
-                                        return Some(v.trim().to_string());
+                                        return Some(v.split(';').next().unwrap_or("").trim().to_string());
                                     }
                                 }
                             }

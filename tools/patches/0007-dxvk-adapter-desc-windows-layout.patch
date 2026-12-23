@@ -1,5 +1,5 @@
 diff --git a/src/dxgi/dxgi_adapter.cpp b/src/dxgi/dxgi_adapter.cpp
-index 259c782..9a04821 100644
+index 259c782..98c36a9 100644
 --- a/src/dxgi/dxgi_adapter.cpp
 +++ b/src/dxgi/dxgi_adapter.cpp
 @@ -215,19 +215,28 @@ namespace dxvk {
@@ -14,7 +14,7 @@ index 259c782..9a04821 100644
 +  static void writeDescWin(void* dst, const DXGI_ADAPTER_DESC3& d, bool flags) {
 +    auto* b = static_cast<unsigned char*>(dst);
 +    std::memset(b, 0, flags ? 0x138 : 0x130);
-+    const char* name = "Radeon RX 6600";
++    const char* name = "Wrapper(Turnip Adreno (TM) 725)";
 +    for (int i = 0; name[i]; i++) { b[i*2] = name[i]; }
 +    auto u32 = [&](int off, uint32_t v){ std::memcpy(b+off, &v, 4); };
 +    auto u64 = [&](int off, uint64_t v){ std::memcpy(b+off, &v, 8); };
