@@ -626,12 +626,24 @@ impl ImportResolver {
                     c.gpr.rax = 0;
                 } else {
                     let (w, h, hz) = MODES[idx];
-                    if okp(a2, 220) {                       // DEVMODEA/W
-                        std::ptr::write_bytes(a2 as *mut u8, 0, 220);
-                        *((a2 + 72) as *mut u32) = w;       // dmPelsWidth
-                        *((a2 + 76) as *mut u32) = h;       // dmPelsHeight
-                        *((a2 + 80) as *mut u32) = 32;      // dmBitsPerPel
-                        *((a2 + 84) as *mut u32) = hz;      // dmDisplayFrequency
+                    // DEVMODEA is 156 B, DEVMODEW 220 B, fields at
+                    // different offsets. Writing 220 B into the A buffer
+                    // zeroed the caller's GS cookie + saved xmm regs ->
+                    // __report_securityfailure abort. Respect dmSize.
+                    let wide = func.ends_with('W');
+                    let (size, bits, pw, ph, freq) = if wide {
+                        (220u64, 176u64, 180u64, 184u64, 192u64)
+                    } else {
+                        (156u64, 112u64, 116u64, 120u64, 128u64)
+                    };
+                    if okp(a2, size) {
+                        std::ptr::write_bytes(a2 as *mut u8, 0, size as usize);
+                        let dm_size_off = if wide { 68 } else { 36 };
+                        *((a2 + dm_size_off) as *mut u16) = size as u16;
+                        *((a2 + bits) as *mut u32) = 32;    // dmBitsPerPel
+                        *((a2 + pw) as *mut u32) = w;       // dmPelsWidth
+                        *((a2 + ph) as *mut u32) = h;       // dmPelsHeight
+                        *((a2 + freq) as *mut u32) = hz;    // dmDisplayFrequency
                     }
                     c.gpr.rax = 1;
                 }

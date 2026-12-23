@@ -1322,6 +1322,15 @@ pub unsafe extern "C" fn gow_trace_enter(cpu: *mut GowCpu, rva: u32) {
     // returning low offsets (0x10, 0x3ff660) in the singleton factory,
     // which corrupts every object built on it. Log pool identity/bounds
     // and pool creation f_40bbe0(base,size,name,...) to find the bad pool.
+    if rva == 0x3eb970 && std::env::var_os("GOW_COOKIETRACE").is_some() {
+        // __security_check_cookie(rcx): log only failures with caller RA.
+        let cookie = if plausible_mem(0x14105a208, 8) { *(0x14105a208 as *const u64) } else { 0 };
+        if c.gpr.rcx != cookie {
+            let ra = if plausible_mem(c.gpr.rsp, 8) { *(c.gpr.rsp as *const u64) } else { 0 };
+            crate::glog!("[gow.cookie] FAIL rcx=0x{:x} cookie=0x{cookie:x} ra=0x{:x} rsp=0x{:x} trace={}",
+                c.gpr.rcx, ra.wrapping_sub(c.image_base), c.gpr.rsp, format_trace(c));
+        }
+    }
     if (rva == 0x40bf10 || rva == 0x40bbe0 || rva == 0x40b640 || rva == 0x40b480 || rva == 0x4afb50 || rva == 0x9a8e90 || rva == 0x4ae0d0)
         && std::env::var_os("GOW_POOLTRACE").is_some()
     {
