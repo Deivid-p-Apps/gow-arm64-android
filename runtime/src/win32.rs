@@ -1037,8 +1037,9 @@ impl ImportResolver {
                 // the boot 30 ms earlier; the engine demonstrably continues and
                 // creates its fibers/threads afterwards. Log loudly, say yes,
                 // stay alive.
-                let n = MISSING.fetch_add(1, Ordering::Relaxed);
-                if n < 8 {
+                static TERM_N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                let n = TERM_N.fetch_add(1, Ordering::Relaxed);
+                if n < 64 {
                     crate::glog!("[gow.win32] TerminateProcess(0x{a0:x}, status=0x{a1:x}) ignored — caller_rva=0x{:x} rsp=0x{:x}",
                         crate::crashlog::current_rva(), c.gpr.rsp);
                     // Return addresses on the guest stack: which assert/abort

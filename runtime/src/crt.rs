@@ -18,6 +18,9 @@ use crate::dispatch::{plausible_mem, GowCpu};
 pub unsafe fn call(cpu: *mut GowCpu, func: &str) -> bool {
     let c = &mut *cpu;
     let (a0, a1, a2, a3) = (c.gpr.rcx, c.gpr.rdx, c.gpr.r8, c.gpr.r9);
+    // MS x64 float args/return live in xmm0/xmm1, NOT rcx/rax. The math
+    // block read rcx and returned rax, so callers got their input back.
+    let (x0, x1) = (c.xmm[0].0[0], c.xmm[1].0[0]);
     let ret = match func {
         // --- memory (vcruntime140) ---
         "memcpy" | "memmove" => {
@@ -222,41 +225,79 @@ pub unsafe fn call(cpu: *mut GowCpu, func: &str) -> bool {
             a1
         }
         // --- math ---
-        "sin" => f64::from_bits(a0).sin().to_bits(),
-        "cos" => f64::from_bits(a0).cos().to_bits(),
-        "tan" => f64::from_bits(a0).tan().to_bits(),
-        "sinf" => (f32::from_bits(a0 as u32).sin() as f64).to_bits(),
-        "cosf" => (f32::from_bits(a0 as u32).cos() as f64).to_bits(),
-        "tanf" => (f32::from_bits(a0 as u32).tan() as f64).to_bits(),
-        "atanf" => (f32::from_bits(a0 as u32).atan() as f64).to_bits(),
-        "atan2f" => (f32::from_bits(a0 as u32).atan2(f32::from_bits(a1 as u32)) as f64).to_bits(),
-        "asinf" => (f32::from_bits(a0 as u32).asin() as f64).to_bits(),
-        "acosf" => (f32::from_bits(a0 as u32).acos() as f64).to_bits(),
-        "sinhf" => (f32::from_bits(a0 as u32).sinh() as f64).to_bits(),
-        "coshf" => (f32::from_bits(a0 as u32).cosh() as f64).to_bits(),
-        "tanhf" => (f32::from_bits(a0 as u32).tanh() as f64).to_bits(),
-        "fmod" => f64::from_bits(a0).rem_euclid(f64::from_bits(a1)).to_bits(),
-        "fmodf" => ((f32::from_bits(a0 as u32) % f32::from_bits(a1 as u32)) as f64).to_bits(),
-        "pow" => f64::from_bits(a0).powf(f64::from_bits(a1)).to_bits(),
-        "powf" => (f32::from_bits(a0 as u32).powf(f32::from_bits(a1 as u32)) as f64).to_bits(),
-        "exp" => f64::from_bits(a0).exp().to_bits(),
-        "exp2f" => (f32::from_bits(a0 as u32).exp2() as f64).to_bits(),
-        "expf" => (f32::from_bits(a0 as u32).exp() as f64).to_bits(),
-        "logf" => (f32::from_bits(a0 as u32).ln() as f64).to_bits(),
-        "log10" => f64::from_bits(a0).log10().to_bits(),
-        "log10f" => (f32::from_bits(a0 as u32).log10() as f64).to_bits(),
-        "log2f" => (f32::from_bits(a0 as u32).log2() as f64).to_bits(),
-        "cbrtf" => (f32::from_bits(a0 as u32).cbrt() as f64).to_bits(),
-        "roundf" => (f32::from_bits(a0 as u32).round() as f64).to_bits(),
-        "sqrt" | "sqrtf" => (f64::from_bits(a0).sqrt()).to_bits(),
+        "sin" => f64::from_bits(x0).sin().to_bits(),
+        "cos" => f64::from_bits(x0).cos().to_bits(),
+        "tan" => f64::from_bits(x0).tan().to_bits(),
+        "sinf" => (f32::from_bits(x0 as u32).sin() as f64).to_bits(),
+        "cosf" => (f32::from_bits(x0 as u32).cos() as f64).to_bits(),
+        "tanf" => (f32::from_bits(x0 as u32).tan() as f64).to_bits(),
+        "atanf" => (f32::from_bits(x0 as u32).atan() as f64).to_bits(),
+        "atan2f" => (f32::from_bits(x0 as u32).atan2(f32::from_bits(x1 as u32)) as f64).to_bits(),
+        "asinf" => (f32::from_bits(x0 as u32).asin() as f64).to_bits(),
+        "acosf" => (f32::from_bits(x0 as u32).acos() as f64).to_bits(),
+        "sinhf" => (f32::from_bits(x0 as u32).sinh() as f64).to_bits(),
+        "coshf" => (f32::from_bits(x0 as u32).cosh() as f64).to_bits(),
+        "tanhf" => (f32::from_bits(x0 as u32).tanh() as f64).to_bits(),
+        "fmod" => f64::from_bits(x0).rem_euclid(f64::from_bits(x1)).to_bits(),
+        "fmodf" => ((f32::from_bits(x0 as u32) % f32::from_bits(x1 as u32)) as f64).to_bits(),
+        "pow" => f64::from_bits(x0).powf(f64::from_bits(x1)).to_bits(),
+        "powf" => (f32::from_bits(x0 as u32).powf(f32::from_bits(x1 as u32)) as f64).to_bits(),
+        "exp" => f64::from_bits(x0).exp().to_bits(),
+        "exp2f" => (f32::from_bits(x0 as u32).exp2() as f64).to_bits(),
+        "expf" => (f32::from_bits(x0 as u32).exp() as f64).to_bits(),
+        "logf" => (f32::from_bits(x0 as u32).ln() as f64).to_bits(),
+        "log10" => f64::from_bits(x0).log10().to_bits(),
+        "log10f" => (f32::from_bits(x0 as u32).log10() as f64).to_bits(),
+        "log2f" => (f32::from_bits(x0 as u32).log2() as f64).to_bits(),
+        "cbrtf" => (f32::from_bits(x0 as u32).cbrt() as f64).to_bits(),
+        "roundf" => (f32::from_bits(x0 as u32).round() as f64).to_bits(),
+        "sqrt" | "sqrtf" => (f64::from_bits(x0).sqrt()).to_bits(),
         "ldexp" => {
             // (double, int)
-            let x = f64::from_bits(a0);
+            let x = f64::from_bits(x0);
             let e = a1 as i32;
             (x * 2f64.powi(e)).to_bits()
         }
+        "frexp" => {
+            // frexp(double, int*): xmm0 in/out, rdx=&exp. Was unimplemented:
+            // mantissa=input, exp=stack garbage, 50x at end of loading.
+            let x = f64::from_bits(x0);
+            let (m, e) = if x == 0.0 || !x.is_finite() { (x, 0) } else {
+                let bits = x.to_bits();
+                let mut e = ((bits >> 52) & 0x7ff) as i32;
+                let m = if e == 0 {
+                    // subnormal: normalize via scaling
+                    let y = x * 2f64.powi(64);
+                    let b = y.to_bits();
+                    e = ((b >> 52) & 0x7ff) as i32 - 64;
+                    f64::from_bits((b & !(0x7ffu64 << 52)) | (1022u64 << 52))
+                } else {
+                    f64::from_bits((bits & !(0x7ffu64 << 52)) | (1022u64 << 52))
+                };
+                (m, e - 1022)
+            };
+            if plausible_mem(a1, 4) { *(a1 as *mut i32) = e; }
+            m.to_bits()
+        }
+        "modf" => {
+            let x = f64::from_bits(x0);
+            if plausible_mem(a1, 8) { *(a1 as *mut u64) = x.trunc().to_bits(); }
+            x.fract().to_bits()
+        }
+        "fabs" => f64::from_bits(x0).abs().to_bits(),
+        "fabsf" => (f32::from_bits(x0 as u32).abs() as f64).to_bits(),
+        "floor" => f64::from_bits(x0).floor().to_bits(),
+        "ceil" => f64::from_bits(x0).ceil().to_bits(),
+        "floorf" => (f32::from_bits(x0 as u32).floor() as f64).to_bits(),
+        "ceilf" => (f32::from_bits(x0 as u32).ceil() as f64).to_bits(),
+        "atan" => f64::from_bits(x0).atan().to_bits(),
+        "atan2" => f64::from_bits(x0).atan2(f64::from_bits(x1)).to_bits(),
+        "asin" => f64::from_bits(x0).asin().to_bits(),
+        "acos" => f64::from_bits(x0).acos().to_bits(),
+        "log" => f64::from_bits(x0).ln().to_bits(),
+        "log2" => f64::from_bits(x0).log2().to_bits(),
         "_finite" => {
-            let x = f64::from_bits(a0);
+            let x = f64::from_bits(x0);
             1 // finite; also used for +inf/-inf/nan checks elsewhere
         }
         // --- utility ---
@@ -420,6 +461,16 @@ pub unsafe fn call(cpu: *mut GowCpu, func: &str) -> bool {
         "getenv" | "_wgetenv" => 0,
         "tolower" => if (b'A' as u64..=b'Z' as u64).contains(&a0) { a0 + 32 } else { a0 },
         "toupper" => if (b'a' as u64..=b'z' as u64).contains(&a0) { a0 - 32 } else { a0 },
+        "isdigit" => ((b'0' as u64..=b'9' as u64).contains(&a0)) as u64,
+        "isalpha" => ((b'a' as u64..=b'z' as u64).contains(&a0) || (b'A' as u64..=b'Z' as u64).contains(&a0)) as u64,
+        "isalnum" => ((b'0' as u64..=b'9' as u64).contains(&a0) || (b'a' as u64..=b'z' as u64).contains(&a0) || (b'A' as u64..=b'Z' as u64).contains(&a0)) as u64,
+        "isspace" => matches!(a0, 9..=13 | 32) as u64,
+        "isupper" => ((b'A' as u64..=b'Z' as u64).contains(&a0)) as u64,
+        "islower" => ((b'a' as u64..=b'z' as u64).contains(&a0)) as u64,
+        "isxdigit" => ((b'0' as u64..=b'9' as u64).contains(&a0) || (b'a' as u64..=b'f' as u64).contains(&a0) || (b'A' as u64..=b'F' as u64).contains(&a0)) as u64,
+        "ispunct" => ((33..=47).contains(&a0) || (58..=64).contains(&a0) || (91..=96).contains(&a0) || (123..=126).contains(&a0)) as u64,
+        "isprint" => ((32..=126).contains(&a0)) as u64,
+        "iscntrl" => (a0 < 32 || a0 == 127) as u64,
         // C signatures: wcstombs(char* dst, const wchar_t* src, size_t n)
         // and mbstowcs(wchar_t* dst, const char* src, size_t n) — dst is a0.
         // The previous handler read src from a0 and wrote to a1, corrupting
@@ -482,6 +533,15 @@ pub unsafe fn call(cpu: *mut GowCpu, func: &str) -> bool {
         }
         _ => return false,
     };
+    // Float-returning CRT functions return in xmm0 (MS x64); mirror there
+    // as well as rax so both conventions read the right value.
+    if matches!(func, "sin"|"cos"|"tan"|"sinf"|"cosf"|"tanf"|"atanf"|"atan2f"|"asinf"|"acosf"
+        |"sinhf"|"coshf"|"tanhf"|"fmod"|"fmodf"|"pow"|"powf"|"exp"|"exp2f"|"expf"|"logf"
+        |"log10"|"log10f"|"log2f"|"cbrtf"|"roundf"|"sqrt"|"sqrtf"|"ldexp"|"frexp"|"modf"
+        |"fabs"|"fabsf"|"floor"|"ceil"|"floorf"|"ceilf"|"atan"|"atan2"|"asin"|"acos"
+        |"log"|"log2"|"atof"|"strtod"|"strtof") {
+        c.xmm[0].0[0] = ret;
+    }
     c.gpr.rax = ret;
     true
 }
