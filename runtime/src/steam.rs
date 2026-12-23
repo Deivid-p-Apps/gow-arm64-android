@@ -67,15 +67,179 @@ pub fn steam_api64(func: &str) -> Option<u64> {
     }
 }
 
-/// Sony compatibility layer: this PC build routes GPU/input through these DLLs.
-/// We provide the entry points the IAT needs; behaviour is added per use.
-pub fn sce(func: &str) -> Option<u64> {
-    // Returning a non-zero handle is only correct where a handle is expected;
-    // callers that need real behaviour will be implemented with the renderer.
-    match func {
-        "initialize" | "sceGnmInit" => Some(0),
-        _ => Some(0),
+/// Sony compatibility layer (libSceGnm/GpuAddress/Pad): this PC build
+/// routes texture sizing through these DLLs. The old generic stub returned
+/// 0 and wrote nothing: Texture::getSizeAlign's hidden out-param stayed
+/// stack garbage, the game read {size=0x28/0x1, align=0}, and the top-down
+/// allocator with align=0 inserted a near-zero descriptor into the Root
+/// pool free-list — every later alloc returned a low offset and the boot
+/// degraded into the shuffle loop. Implement the texture core for real:
+/// TextureSpec (0x30), Texture regs (0x20), SizeAlign {u32 size, u32
+/// align} via hidden out in RDX (this in RCX), rax = hidden out.
+pub unsafe fn sce_call(cpu: *mut crate::dispatch::GowCpu, dll: &str, func: &str) -> u64 {
+    use crate::dispatch::plausible_mem;
+    let c = &mut *cpu;
+    let (a0, a1, a2, a3) = (c.gpr.rcx, c.gpr.rdx, c.gpr.r8, c.gpr.r9);
+    let stack = |n: u64| -> u64 {
+        let a = c.gpr.rsp + 0x28 + n * 8;
+        if plausible_mem(a, 8) { *(a as *const u64) } else { 0 }
+    };
+    let rd32 = |a: u64| -> u32 {
+        if plausible_mem(a, 4) { *(a as *const u32) } else { 0 }
+    };
+    let wr32 = |a: u64, v: u32| {
+        if plausible_mem(a, 4) { *(a as *mut u32) = v; }
+    };
+    // Encode a Texture (8 u32 regs) from spec fields.
+    let encode = |tex: u64, ty: u32, w: u32, h: u32, depth: u32, mips: u32, slices: u32, df: u32, tile: u32| {
+        let (w, h, depth, mips, slices) = (w.max(1), h.max(1), depth.max(1), mips.max(1), slices.max(1));
+        wr32(tex, 0);
+        wr32(tex + 4, 0);
+        wr32(tex + 8, (w - 1) | ((h - 1) << 14));
+        wr32(tex + 12, (ty << 28) | (tile << 20));
+        wr32(tex + 16, depth - 1);
+        wr32(tex + 20, ((slices - 1) << 13) | ((mips - 1) << 4));
+        wr32(tex + 24, df);
+        wr32(tex + 28, 0);
+    };
+    let decode = |tex: u64| -> (u32, u32, u32, u32, u32, u32, u32, u32) {
+        let r2 = rd32(tex + 8);
+        let r3 = rd32(tex + 12);
+        let r5 = rd32(tex + 20);
+        (
+            r3 >> 28,                 // type
+            (r2 & 0x3fff) + 1,        // width
+            ((r2 >> 14) & 0x3fff) + 1, // height
+            (rd32(tex + 16) & 0x1fff) + 1, // depth
+            ((r5 >> 4) & 0xf) + 1,    // mips
+            ((r5 >> 13) & 0x1fff) + 1, // slices
+            rd32(tex + 24),           // data format (private reg6)
+            (r3 >> 20) & 0x1f,        // tile mode
+        )
+    };
+    let ret = match func {
+        // TextureSpec::init(this) -> void
+        f if f.contains("init@TextureSpec") => {
+            for i in 0..12u64 { wr32(a0 + i * 4, 0); }
+            wr32(a0 + 0x0c, 1); // depth
+            wr32(a0 + 0x14, 1); // mips
+            wr32(a0 + 0x18, 1); // slices
+            0
+        }
+        // Texture::init(this, spec*) -> i32
+        f if f.contains("init@Texture@") => {
+            let (ty, w, h, depth, mips, slices, df, tile) = (
+                rd32(a1), rd32(a1 + 4), rd32(a1 + 8), rd32(a1 + 0x0c),
+                rd32(a1 + 0x14), rd32(a1 + 0x18), rd32(a1 + 0x1c), rd32(a1 + 0x20),
+            );
+            encode(a0, ty, w, h, depth, mips, slices, df, tile);
+            static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 16 {
+                crate::glog!("[gow.sce] Texture::init type{ty} {w}x{h} depth{depth} mips{mips} slices{slices} fmt0x{df:x} tile{tile}");
+            }
+            0
+        }
+        // Texture::getSizeAlign(this, hidden_out) -> rax = hidden_out
+        f if f.contains("getSizeAlign@Texture") => {
+            let (ty, w, h, depth, mips, slices, df, _tile) = decode(a0);
+            let (size, align) = texture_size_align(ty, w, h, depth, mips, slices, df);
+            wr32(a1, size);
+            wr32(a1 + 4, align);
+            a1
+        }
+        // Texture::getDataFormat(this, hidden_out) -> rax = hidden_out
+        f if f.contains("getDataFormat@Texture") => {
+            wr32(a1, rd32(a0 + 24));
+            a1
+        }
+        f if f.contains("getLastMipLevel") => ((rd32(a0 + 20) >> 4) & 0xf) as u64,
+        // initAs2d/2dArray/3d/Cubemap(this, hidden_out, w, h, ..., mips,
+        // format, tile, ...): encode + write SizeAlign to hidden out.
+        f if f.contains("initAs") => {
+            let (ty, slices, depth) = if f.contains("Cubemap") {
+                (11, 6, 1)
+            } else if f.contains("3d") {
+                (10, 1, a3 as u32)
+            } else if f.contains("2dArray") {
+                (13, a3 as u32, 1)
+            } else {
+                (9, 1, 1)
+            };
+            // (w=a2, h=a3 for 2d/cubemap; array/3d shift by one)
+            let (w, h, mips, df, tile) = if ty == 9 || ty == 11 {
+                (a2 as u32, a3 as u32, stack(0) as u32, stack(1) as u32, stack(2) as u32)
+            } else {
+                (a2 as u32, a3 as u32, stack(1) as u32, stack(2) as u32, stack(3) as u32)
+            };
+            let (w, h) = if ty == 13 || ty == 10 { (a2 as u32, stack(0) as u32) } else { (w, h) };
+            encode(a0, ty, w, h, depth, mips, slices, df, tile);
+            let (size, align) = texture_size_align(ty, w, h, depth, mips, slices, df);
+            wr32(a1, size);
+            wr32(a1 + 4, align);
+            a1
+        }
+        // DataFormat::build(surf, chanType, x, y, z, w) -> u32
+        f if f.contains("build@DataFormat") => {
+            let (x, y, z, w) = (a2 as u32, a3 as u32, stack(0) as u32, stack(1) as u32);
+            ((a0 as u32) | ((a1 as u32) << 8) | (x << 12) | (y << 15) | (z << 18) | (w << 21)) as u64
+        }
+        f if f.contains("getSurfaceFormat@DataFormat") => (a0 & 0xff) as u64,
+        f if f.contains("getTextureChannelType@DataFormat") || f.contains("getChannelType@DataFormat") => {
+            ((a0 >> 8) & 0xf) as u64
+        }
+        f if f.contains("getBitsPerElement@DataFormat") => {
+            (bytes_per_pixel(a0 as u32) * 8) as u64
+        }
+        // GpuAddress out-params: must be written, they were stack garbage.
+        f if f.contains("getFlagsForSurfaceType") => { wr32(a1, 0); 0 }
+        f if f.contains("getMicroTileModeForSurfaceType") => { wr32(a1, 0); 0 }
+        f if f.contains("getArrayModeForSurfaceType") => { wr32(a1, 1); 0 } // linear
+        f if f.contains("computeSurfaceTileMode") => { wr32(a1, 8); 0 } // game's linear tile
+        _ => {
+            crate::glog!("[gow.sce] {dll}!{func} -> 0");
+            0
+        }
+    };
+    ret
+}
+
+/// Bytes per pixel for a Gnm DataFormat (surface_format in bits 0..8).
+fn bytes_per_pixel(df: u32) -> u32 {
+    if df == 0x00b2_4705 {
+        return 8;
     }
+    match df & 0xff {
+        1 => 1,
+        2 | 3 | 35 | 38 => 2,
+        4 | 5 | 6 | 9 | 10 | 37 | 39 | 40 | 41 => 4,
+        11 | 12 => 8,
+        14 => 16,
+        36 => 1,
+        _ => 4,
+    }
+}
+
+/// Linear texture size/align: sum mips, multiply slices (cubemap = 6
+/// faces), BC formats round w/h up to 4 per mip. Align 256, min size 256.
+fn texture_size_align(ty: u32, w: u32, h: u32, depth: u32, mips: u32, slices: u32, df: u32) -> (u32, u32) {
+    let bpp = bytes_per_pixel(df) as u64;
+    let bc = (35..=41).contains(&(df & 0xff));
+    let faces = if ty == 11 { 6 } else { slices.max(1) } as u64;
+    let mut total: u64 = 0;
+    for i in 0..mips.max(1).min(16) {
+        let mut mw = (w >> i).max(1) as u64;
+        let mut mh = (h >> i).max(1) as u64;
+        if bc {
+            mw = mw.div_ceil(4);
+            mh = mh.div_ceil(4);
+            total += mw * mh * bpp * (depth >> i).max(1) as u64;
+        } else {
+            total += mw * mh * bpp * (depth >> i).max(1) as u64;
+        }
+    }
+    total *= faces;
+    let size = total.div_ceil(256) * 256;
+    (size.max(256).min(u32::MAX as u64) as u32, 256)
 }
 
 /// XInput 1.4: report a neutral (disconnected-style) state until the Android
@@ -92,6 +256,15 @@ pub fn xinput(func: &str) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn texture_size_align_examples() {
+        // Default 4x4 / 4x1 RGBA8 (df 0xfac00a): min size, align 256.
+        assert_eq!(texture_size_align(9, 4, 4, 1, 1, 1, 0x00fa_c00a), (256, 256));
+        assert_eq!(texture_size_align(9, 4, 1, 1, 1, 1, 0x00fa_c00a), (256, 256));
+        // 1920x1080 R8 (surface 1), 10 slices.
+        assert_eq!(texture_size_align(13, 1920, 1080, 1, 1, 10, 1), (20_736_000, 256));
+    }
 
     #[test]
     fn context_init_returns_dereferenceable_interface() {

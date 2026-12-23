@@ -1233,11 +1233,10 @@ impl ImportResolver {
                 true
             }
             (dll, _) if dll.starts_with("libsce") => {
-                // Sony compatibility DLLs (libSceGnm/Pad/JobManager/GpuAddress):
-                // return a non-null handle so callers don't deref null.
-                let v = crate::steam::sce(func).unwrap_or(0);
-                crate::glog!("[gow.sce] {dll}!{func} -> 0x{v:x}");
-                c.gpr.rax = v;
+                // Sony compatibility DLLs (libSceGnm/Pad/JobManager/
+                // GpuAddress): texture sizing is implemented for real in
+                // steam::sce_call (the generic 0 stub poisoned the pool).
+                c.gpr.rax = crate::steam::sce_call(cpu, dll, func);
                 true
             }
             ("user32.dll", "GetAsyncKeyState") | ("user32.dll", "GetKeyState") => {

@@ -359,3 +359,15 @@ falhava e o jogo chamava TerminateProcess(0xC0000409) seguindo degradado
 (%s/%ls/%c/%d/%u/%x/%f/flags/width/precision) sobre a va_list guest, com
 testes; fopen("") sumiu e o jogo passou a logar os adapters D3D.
 Diagnóstico GOW_POOLTRACE=1 loga criação/alloc dos pools do alocador.
+
+## D047 — libsce TextureSpec/getSizeAlign reais (fim do envenenamento do pool)
+O stub genérico `libsce* -> 0` não escrevia o out-param escondido de
+`Texture::getSizeAlign` (SizeAlign {u32 size, u32 align} em RDX, this em
+RCX): o jogo lia lixo de stack {size=0x28/0x1, align=0}, o alloc top-down
+com align=0 inseria descritor de base ~0 na free-list do Root e todo alloc
+seguinte retornava offset baixo (factory 0x10, WwiseHeap base 0x4000,
+shuffle infinito). Implementado `steam::sce_call`: TextureSpec::init,
+Texture::init (regs 0x20), getSizeAlign linear (mips/slices/cubemap/BC,
+align 256), initAs*, DataFormat build/getters e os out-params do
+GpuAddress. Resultado: sem TerminateProcess, sem INSERT-LOW, boot passa
+do factory e entra em carregamento (sample 0x40358b contando, calls_missed=1).
