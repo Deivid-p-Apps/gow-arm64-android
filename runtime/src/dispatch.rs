@@ -756,8 +756,23 @@ pub unsafe extern "C" fn gow_load(cpu: *mut GowCpu, addr: u64, size: u32) -> u64
     }
 }
 
+pub static STACKWATCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 #[no_mangle]
 pub unsafe extern "C" fn gow_store(cpu: *mut GowCpu, addr: u64, v: u64, size: u32) {
+    {
+        let w = STACKWATCH.load(std::sync::atomic::Ordering::Relaxed);
+        let rip_rva = (*cpu).rip.wrapping_sub((*cpu).image_base);
+        if w != 0 && (*cpu).gpr.rsp < w.wrapping_sub(0x278) && addr >= w.wrapping_sub(0x40) && addr < w && size >= 4
+            && !(0x4f1e90..0x4f2600).contains(&rip_rva)
+            && plausible_mem(addr, 8) {
+            static WN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            if WN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 40 {
+                let c = &*cpu;
+                crate::glog!("[gow.stackwatch] store v=0x{v:x} addr=0x{addr:x} (entry-0x{:x}) size={size} rip_rva=0x{:x} trace={}",
+                    w - addr, c.rip.wrapping_sub(c.image_base), format_trace(c));
+            }
+        }
+    }
     if addr == 0x14242e268 && std::env::var_os("GOW_SPAWNTRACE").is_some() {
         let c = &*cpu;
         crate::glog!("[gow.watch] store [0x14242e268]=0x{v:x} size={size} rip_rva=0x{:x} trace={}",
@@ -1254,9 +1269,46 @@ unsafe fn resolve_jmp_stub(cpu: *mut GowCpu, mut target_va: u64) -> u64 {
     target_va
 }
 
+/// Callee-saved guard (env GOW_CALLEE_GUARD): snapshot before an indirect
+/// call, log divergence after. Spawn/activation loses r13/rbp somewhere.
+unsafe fn callee_snapshot(cpu: *mut GowCpu) -> [u64; 9] {
+    let c = &*cpu;
+    [c.gpr.rbx, c.gpr.rbp, c.gpr.rsi, c.gpr.rdi, c.gpr.r12, c.gpr.r13, c.gpr.r14, c.gpr.r15, c.gpr.rsp]
+}
+#[no_mangle]
+pub unsafe extern "C" fn gow_callee_save(cpu: *mut GowCpu, out: *mut u64) {
+    let snap = callee_snapshot(cpu);
+    for (i, v) in snap.iter().enumerate() { *out.add(i) = *v; }
+}
+#[no_mangle]
+pub unsafe extern "C" fn gow_callee_check(cpu: *mut GowCpu, before: *const u64, target_rva: u32, caller_rva: u32) {
+    let mut b = [0u64; 9];
+    for i in 0..9 { b[i] = *before.add(i); }
+    callee_check(cpu, b, target_rva as u64, caller_rva as u64);
+}
+unsafe fn callee_check(cpu: *mut GowCpu, before: [u64; 9], target: u64, caller_rva: u64) {
+    if std::env::var_os("GOW_CALLEE_GUARD").is_none() { return; }
+    let after = callee_snapshot(cpu);
+    // Ignore rdi/rsp: mid-function jump-table targets legitimately move
+    // them. rbx/rbp/rsi/r12-r15 must survive any call.
+    let idx = [0usize, 1, 2, 4, 5, 6, 7];
+    if caller_rva != 0x9ecccd && idx.iter().any(|&i| after[i] != before[i]) {
+        static GN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        if GN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 60 {
+            crate::glog!("[gow.callee] target=0x{target:x} caller_rva=0x{caller_rva:x} before={before:x?} after={after:x?}");
+        }
+    }
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn gow_call_ptr(cpu: *mut GowCpu, target_va: u64) {
     let target_va = resolve_jmp_stub(cpu, target_va);
+    if std::env::var_os("GOW_CALLEE_GUARD").is_some() {
+        let caller = (*cpu).rip.wrapping_sub((*cpu).image_base);
+        if (0x468880..0x468960).contains(&caller) || (0x4f1e90..0x4f2600).contains(&caller) {
+            crate::glog!("[gow.callptr] caller_rva=0x{caller:x} target=0x{target_va:x} rcx=0x{:x} rdx=0x{:x}", (*cpu).gpr.rcx, (*cpu).gpr.rdx);
+        }
+    }
     // `call [reg/mem]` is an INDIRECT CALL: unlike `jmp`, control must come back
     // to the instruction after the call with the callee's result in RAX. The
     // recompiler's model is nested C calls (D008): a direct call pushes the
@@ -1267,14 +1319,21 @@ pub unsafe extern "C" fn gow_call_ptr(cpu: *mut GowCpu, target_va: u64) {
     // needed. That is what made the job workers call `[rbx+0x10]` out of order
     // and the scheduler see a zero job descriptor (D041).
     if crate::hostcall::is_thunk(target_va) {
+        let before = callee_snapshot(cpu);
+        let caller = (*cpu).rip.wrapping_sub((*cpu).image_base);
         crate::hostcall::call(target_va, cpu);
+        callee_check(cpu, before, target_va, caller);
         return;
     }
     let c = &mut *cpu;
     if target_va >= c.image_base && target_va < c.image_base + c.image_size {
         let rva = (target_va - c.image_base) as u32;
         if let Some(f) = c.func_map.get(&rva).copied() {
+            let before = callee_snapshot(cpu);
+            let caller = c.rip.wrapping_sub(c.image_base);
+            gow_trace_enter(cpu, rva);
             f(cpu); // run inline; the callee's `ret` is a C return
+            callee_check(cpu, before, target_va, caller);
             return;
         }
         // In-image but not lifted: fall back to the deferred dispatch.
@@ -1305,11 +1364,22 @@ pub unsafe extern "C" fn gow_call_ptr(cpu: *mut GowCpu, target_va: u64) {
 
 #[no_mangle]
 pub unsafe extern "C" fn gow_call_indirect(cpu: *mut GowCpu, target_va: u64) {
+    if std::env::var_os("GOW_CALLEE_GUARD").is_some() {
+        static JN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let cr = (*cpu).rip.wrapping_sub((*cpu).image_base);
+        if (0x54e9f0..0x54f000).contains(&cr) || (0x550ee0..0x551000).contains(&cr) && JN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 80 {
+            crate::glog!("[gow.jmpind] caller_rva=0x{:x} target=0x{target_va:x} rax=0x{:x} rcx=0x{:x}",
+                (*cpu).rip.wrapping_sub((*cpu).image_base), (*cpu).gpr.rax, (*cpu).gpr.rcx);
+        }
+    }
     let target_va = resolve_jmp_stub(cpu, target_va);
     let _c = &mut *cpu;
     // Host thunk (COM method / host-provided function): run it directly.
     if crate::hostcall::is_thunk(target_va) {
+        let before = callee_snapshot(cpu);
+        let caller = (*cpu).rip.wrapping_sub((*cpu).image_base);
         crate::hostcall::call(target_va, cpu);
+        callee_check(cpu, before, target_va, caller);
         return;
     }
     let c = &mut *cpu;
@@ -1320,7 +1390,11 @@ pub unsafe extern "C" fn gow_call_indirect(cpu: *mut GowCpu, target_va: u64) {
         // target in next_rva and returning let the caller continue with
         // callee-saved registers clobbered (r14=0) and the epilogue skipped.
         if let Some(f) = c.func_map.get(&rva).copied() {
+            let before = callee_snapshot(cpu);
+            let caller = c.rip.wrapping_sub(c.image_base);
+            gow_trace_enter(cpu, rva);
             f(cpu);
+            callee_check(cpu, before, target_va, caller);
             return;
         }
         c.next_rva = rva;
@@ -1419,6 +1493,9 @@ pub unsafe extern "C" fn gow_trace_enter(cpu: *mut GowCpu, rva: u32) {
     let i = (c.call_trace_pos & 31) as usize;
     c.call_trace[i] = rva;
     c.call_trace_pos = c.call_trace_pos.wrapping_add(1);
+    if rva == 0x4f1e90 && std::env::var_os("GOW_STACKWATCH").is_some() {
+        STACKWATCH.store(c.gpr.rsp, std::sync::atomic::Ordering::Relaxed);
+    }
     // Allocator-pool diagnostic (env-gated): f_40bf10(pool,size,align) is
     // returning low offsets (0x10, 0x3ff660) in the singleton factory,
     // which corrupts every object built on it. Log pool identity/bounds
@@ -1451,7 +1528,7 @@ pub unsafe extern "C" fn gow_trace_enter(cpu: *mut GowCpu, rva: u32) {
             c.gpr.rcx, c.gpr.rdx, c.gpr.r8, c.gpr.r9,
             rd(t), rd(t+8), rd(t+16), rd(t+24), rd(t+32), rd(t+40), format_trace(c));
     }
-    if (rva == 0x60dd80 || rva == 0x4f1e90 || rva == 0xbb8f90 || rva == 0xbb9280 || rva == 0xc1e5d0 || rva == 0xbc27b0 || rva == 0xbc24d4)
+    if (rva == 0x60dd80 || rva == 0x4f1e90 || rva == 0x592770 || rva == 0x54de50 || rva == 0x1029c0 || rva == 0xbb8f90 || rva == 0xbb9280 || rva == 0xc1e5d0 || rva == 0xbc27b0 || rva == 0xbc24d4)
         && std::env::var_os("GOW_SPAWNTRACE").is_some()
     {
         static SN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);

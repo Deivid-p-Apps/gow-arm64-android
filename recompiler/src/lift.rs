@@ -382,6 +382,43 @@ pub fn lift(pe: &PeImage, out_dir: &std::path::Path) -> Result<LiftOutput> {
                     // thread then spun in the job manager waiting on work that
                     // function should do (e.g. 0x156250, a std::less comparator with
                     // 369 lea references). Seed every in-.text, 16-aligned target.
+                    // Switch jump tables: `mov ecx,[r8+rax*4+TABLE_RVA]`
+                    // `add rcx,r8` `jmp rcx` (r8 = image base). Targets are
+                    // i32 RVAs in a table after the function, often in a
+                    // cold chunk outside the current body bound, so the
+                    // jmp-reg switch had no case for them and
+                    // gow_call_indirect queued next_rva and returned,
+                    // aborting the guest function mid-frame with
+                    // callee-saved registers clobbered (f_54e9f0 switch
+                    // case 0x54f851). Seed every table target.
+                    if insn.mnemonic() == iced_x86::Mnemonic::Mov
+                        && insn.op1_kind() == OpKind::Memory
+                        && insn.memory_index_scale() == 4
+                        && insn.memory_index() != Register::None
+                        && insn.memory_base() != Register::None
+                        && insn.memory_base() != Register::RIP
+                    {
+                        let disp = insn.memory_displacement64();
+                        if disp >= 0x10000 && disp < tend as u64 {
+                            if let Some(toff) = PeImage::rva_to_off(&pe.sections, disp as u32) {
+                                let mut targets = Vec::new();
+                                for i in 0..1024usize {
+                                    let o = toff + i * 4;
+                                    if o + 4 > pe.bytes.len() { break; }
+                                    let v = i32::from_le_bytes(pe.bytes[o..o+4].try_into().unwrap());
+                                    if v < tva as i32 || v >= tend as i32 { break; }
+                                    targets.push(v as u32);
+                                }
+                                // Require a plausible table: at least 2
+                                // entries, all near the table's function.
+                                if targets.len() >= 2 {
+                                    for t in targets {
+                                        if entries.insert(t) { added += 1; }
+                                    }
+                                }
+                            }
+                        }
+                    }
                     if insn.mnemonic() == iced_x86::Mnemonic::Lea
                         && insn.is_ip_rel_memory_operand()
                     {
@@ -770,7 +807,7 @@ fn emit(c: &mut String, insn: &Instruction, image_base: u64, iat: &std::collecti
                 writeln!(c, "  gow_push64(cpu, 0x{ret:x}u);")?;
                 writeln!(c, "  gow_trace_enter(cpu, 0x{t:x}u);")?;
                 if entries.contains(&t) {
-                    writeln!(c, "  f_{t:x}(cpu);")?;
+                    writeln!(c, "  {{ uint64_t _sv[9]; gow_callee_save(cpu, _sv); f_{t:x}(cpu); gow_callee_check(cpu, _sv, 0x{t:x}u, 0x{ret:x}u); }}")?;
                 } else {
                     writeln!(c, "  gow_trampoline(cpu, 0x{t:x}u);")?;
                 }
