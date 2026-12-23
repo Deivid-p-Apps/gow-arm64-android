@@ -238,12 +238,16 @@ fn misscall_seen() -> &'static Mutex<std::collections::HashSet<u64>> {
 /// the same wild address (build #167: 277k identical badloads → 455 MB log,
 /// which buried the real 0xC0000409 root cause and filled device storage).
 pub fn memfault_seen(rva: u64, addr: u64) -> bool {
-    static S: OnceLock<Mutex<std::collections::HashSet<(u64, u64)>>> = OnceLock::new();
-    let seen = S.get_or_init(|| Mutex::new(std::collections::HashSet::new()));
+    static S: OnceLock<Mutex<std::collections::HashMap<u64, u32>>> = OnceLock::new();
+    let seen = S.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
     let mut g = match seen.lock() { Ok(g) => g, Err(p) => p.into_inner() };
-    // Hard cap so a pathological run cannot grow this without bound.
-    if g.len() >= 4096 { return false; }
-    g.insert((rva, addr))
+    // Cap per RVA, not per address: a free-list walk faults on thousands of
+    // distinct addresses from one instruction, and logging each stalled boot.
+    if g.len() >= 4096 && !g.contains_key(&rva) { return false; }
+    let n = g.entry(rva).or_insert(0);
+    *n += 1;
+    let _ = addr;
+    *n <= 8
 }
 
 /// True the FIRST time a given RVA is dispatched with no lifted entry. Dedups
@@ -2183,5 +2187,19 @@ pub unsafe extern "C" fn gow_run(cpu: *mut GowCpu, entry_rva: u32) {
             crate::glog!("[gow] step budget exhausted");
             break;
         }
+    }
+}
+
+#[cfg(test)]
+mod memfault_tests {
+    #[test]
+    fn memfault_log_caps_per_rva() {
+        // Free-list builder walks thousands of distinct wild addresses from
+        // one RVA; logging each (trace+regs+ranges) stalled boot for minutes.
+        let rva = 0xdead_0001;
+        let logged = (0..100u64).filter(|&a| super::memfault_seen(rva, a)).count();
+        assert!(logged <= 8, "logged {logged} faults for one rva");
+        // A different RVA still gets its first fault logged.
+        assert!(super::memfault_seen(0xdead_0002, 0));
     }
 }

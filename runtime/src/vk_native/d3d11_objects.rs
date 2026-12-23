@@ -31,6 +31,27 @@ pub const DXGI_ERROR_NOT_FOUND: u64 = 0x887A_0002;
 pub const DXGI_ERROR_INVALID_CALL: u64 = 0x887A_0001;
 pub const DXGI_ERROR_UNSUPPORTED: u64 = 0x887A_0004;
 
+/// Highest D3D feature level the native backend claims: 11_1 (0xb100).
+/// God of War requires at least 11_1 and aborts graphics init below it.
+pub const MAX_FEATURE_LEVEL: u32 = 0xb100;
+
+/// Pick the feature level `D3D11CreateDevice` reports, like the real API:
+/// the first requested level the backend supports. An empty request is the
+/// NULL-list default, which tops out at 11_0. `None` = nothing requested is
+/// supported, so creation must fail with DXGI_ERROR_UNSUPPORTED.
+pub const SLOT_ENUM_ADAPTERS: usize = 7;
+pub const SLOT_ADAPTER_GET_DESC1: usize = 10;
+pub const SLOT_ENUM_ADAPTERS1: usize = 12;
+pub const SLOT_FACTORY_CHECK_FEATURE: usize = 28;
+pub const SLOT_ENUM_BY_GPU_PREFERENCE: usize = 29;
+
+pub fn choose_feature_level(requested: &[u32]) -> Option<u32> {
+    if requested.is_empty() {
+        return Some(0xb000);
+    }
+    requested.iter().copied().find(|&fl| fl <= MAX_FEATURE_LEVEL)
+}
+
 /// Virtual-call state for the native graphics objects.
 ///
 /// **Important:** all vtables are built here, up front, never inside a handler.
@@ -179,11 +200,12 @@ fn is_known_iid(d0: u64, d1: u64) -> bool {
     const IDXGI_DEVICE: (u64, u64) =
         iid_of(0x54ec_77b8, 0xef17, 0x4a70, [0xbf, 0x9f, 0x9b, 0x1a, 0x9c, 0x0e, 0x38, 0x05]);
     let passed = (d0, d1);
-    // Match what the engine tolerates: accept the base factory/device/swapchain
-    // and the adapter chain, but NOT the high IDXGIFactory2..7 revisions. The
-    // engine's GPU/VRAM probe takes a different (broken on this heap) path when
-    // it gets a Factory6 — DXVK answers E_NOINTERFACE for it and the engine
-    // falls back to the IDXGIFactory1 path, which works.
+    // Accept the base factory/device/swapchain, the adapter chain and
+    // IDXGIFactory6: graphics init (f_993210) QIs Factory6 to enumerate
+    // adapters via EnumAdapterByGpuPreference (vtable+0xe8) and has NO
+    // fallback — rejecting it left zero adapters, then the
+    // D3D_FEATURE_LEVEL_11_1 msgbox and a null-object crash. Other high
+    // factory revisions stay rejected.
     passed == IUNKNOWN
         || passed == IDXGI_FACTORY1
         || passed == ID3D11_DEVICE
@@ -193,6 +215,7 @@ fn is_known_iid(d0: u64, d1: u64) -> bool {
         || passed == IDXGI_ADAPTER2
         || passed == IDXGI_ADAPTER3
         || passed == IDXGI_DEVICE
+        || passed == IDXGI_FACTORY6
 }
 
 /// Encode a GUID as the two little-endian qwords a COM caller passes in `riid`.
@@ -257,9 +280,6 @@ pub fn make_dxgi_factory() -> u64 {
     let query = make_query_interface();
     let addref = hostcall::register(|cpu| unsafe { (*cpu).gpr.rax = 1; });
     let release = hostcall::register(|cpu| unsafe { (*cpu).gpr.rax = 0; });
-    let not_found = hostcall::register(|cpu| unsafe {
-        (*cpu).gpr.rax = DXGI_ERROR_NOT_FOUND;
-    });
     let make_window_assoc = hostcall::register(|cpu| unsafe { (*cpu).gpr.rax = S_OK; });
     // EnumAdapters1(this, index, ppAdapter): return the single native adapter
     // object for index 0, DXGI_ERROR_NOT_FOUND beyond it. The engine's GPU probe
@@ -327,14 +347,12 @@ pub fn make_dxgi_factory() -> u64 {
             (0, query),
             (1, addref),
             (2, release),
-            (7, not_found),
+            (SLOT_ENUM_ADAPTERS, enum_adapters1),
             (8, make_window_assoc),
-            (12, enum_adapters1),
+            (SLOT_ENUM_ADAPTERS1, enum_adapters1),
             (10, create_swapchain),
-            (25, enum_by_index),
-            (26, check_feature),
-            (29, enum_by_index),
-            (30, enum_by_index),
+            (SLOT_FACTORY_CHECK_FEATURE, check_feature),
+            (SLOT_ENUM_BY_GPU_PREFERENCE, enum_by_index),
         ],
         VT_LEN,
     )
@@ -402,8 +420,8 @@ fn make_dxgi_adapter() -> u64 {
     });
     hostcall::build_vtable(
         &[(0, query), (1, addref), (2, release), (7, enum_outputs), (8, get_desc),
-          (9, check_support), (10, adapter_extra), (11, adapter_extra),
-          (12, adapter_extra), (13, adapter_extra), (14, adapter_extra), (15, adapter_extra)],
+          (9, check_support), (SLOT_ADAPTER_GET_DESC1, get_desc), (11, get_desc),
+          (12, get_desc), (13, adapter_extra), (14, adapter_extra), (15, adapter_extra)],
         VT_LEN,
     )
 }
@@ -490,7 +508,7 @@ fn make_d3d11_device() -> u64 {
     // 33 CheckFeatureSupport,34 GetPrivateData,35 SetPrivateData,
     // 36 SetPrivateDataInterface,37 GetCreationFlags,38 OpenSharedResource1,
     // 39 OpenSharedResourceByName.
-    const VT_LEN: usize = 40;
+    const VT_LEN: usize = 42;
     let query = make_query_interface();
     let addref = hostcall::register(|cpu| unsafe { (*cpu).gpr.rax = 1; });
     let release = hostcall::register(|cpu| unsafe { (*cpu).gpr.rax = 0; });
@@ -516,6 +534,26 @@ fn make_d3d11_device() -> u64 {
         }
         c.gpr.rax = S_OK;
     });
+    // CheckFeatureSupport(this, feature, pData, size): zeroed caps + S_OK.
+    // The engine probes 11_1 options (UAV loads, etc.) right after creation;
+    // E_NOTIMPL here reads as "unsupported" garbage downstream.
+    let check_feature_support = hostcall::register(|cpu| unsafe {
+        let c = &mut *cpu;
+        let out = arg(c, 2);
+        let size = arg(c, 3);
+        if out != 0 {
+            std::ptr::write_bytes(out as *mut u8, 0, (size as usize).min(0x100));
+        }
+        c.gpr.rax = S_OK;
+    });
+    let creation_flags = hostcall::register(|cpu| unsafe { (*cpu).gpr.rax = 0; });
+    let device_removed_reason = hostcall::register(|cpu| unsafe { (*cpu).gpr.rax = S_OK; });
+    let get_immediate_context = hostcall::register(|cpu| unsafe {
+        let c = &mut *cpu;
+        let out = arg(c, 1);
+        let ctx = state().lock().unwrap().context_obj;
+        store_out(out, ctx);
+    });
     hostcall::build_vtable(
         &[
             (0, query),
@@ -524,6 +562,10 @@ fn make_d3d11_device() -> u64 {
             (27, notimpl), // CreateDeferredContext -> E_NOTIMPL (immediate only)
             (29, check_format),
             (30, check_ms_quality),
+            (33, check_feature_support),
+            (37, creation_flags),
+            (38, device_removed_reason),
+            (39, get_immediate_context),
         ],
         VT_LEN,
     )
@@ -656,16 +698,31 @@ pub unsafe fn call_entry(func: &str, cpu: *mut GowCpu) -> u64 {
             //   pFeatureLevels, FeatureLevels, SDKVersion, ppDevice, pFeatureLevel,
             //   ppImmediateContext).
             let c = &mut *cpu;
+            let p_levels = arg(c, 4);
+            let n_levels = arg(c, 5) as usize;
             let pp_device = arg(c, 7);
             let p_feature_level = arg(c, 8);
             let pp_context = arg(c, 9);
+            let requested: Vec<u32> = if p_levels != 0 && n_levels > 0 {
+                (0..n_levels.min(16))
+                    .map(|i| *((p_levels as *const u32).add(i)))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let Some(fl) = choose_feature_level(&requested) else {
+                crate::glog!(
+                    "[gow.vk.native.d3d11] D3D11CreateDevice: no supported level in {requested:x?}"
+                );
+                return DXGI_ERROR_UNSUPPORTED;
+            };
             store_out(pp_device, device);
             store_out(pp_context, immediate_context());
             if p_feature_level != 0 {
-                *(p_feature_level as *mut u32) = 0xb000; // D3D_FEATURE_LEVEL_11_0
+                *(p_feature_level as *mut u32) = fl;
             }
             crate::glog!(
-                "[gow.vk.native.d3d11] D3D11CreateDevice -> device=0x{device:x} fl=11_0"
+                "[gow.vk.native.d3d11] D3D11CreateDevice -> device=0x{device:x} fl=0x{fl:x} requested={requested:x?}"
             );
             S_OK
         }
@@ -691,4 +748,49 @@ pub fn frames_presented() -> u64 {
 
 pub fn has_presented() -> bool {
     state().lock().unwrap().first_present.load(Ordering::Relaxed) != 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::choose_feature_level;
+
+    #[test]
+    fn feature_level_honours_requested_11_1() {
+        // God of War asks for 11_1 first and refuses to init graphics below it
+        // ("Version Not Supported" msgbox, then a null-object crash). Reporting
+        // a hard-coded 11_0 was the blocker.
+        assert_eq!(choose_feature_level(&[0xb100, 0xb000]), Some(0xb100));
+        assert_eq!(choose_feature_level(&[0xb000]), Some(0xb000));
+        // Above what the backend claims: skip to the next requested level.
+        assert_eq!(choose_feature_level(&[0xc000, 0xb100]), Some(0xb100));
+        // Nothing supported requested: fail honestly instead of faking success.
+        assert_eq!(choose_feature_level(&[0xc000]), None);
+        // NULL pFeatureLevels: D3D11 default list tops out at 11_0.
+        assert_eq!(choose_feature_level(&[]), Some(0xb000));
+    }
+
+    #[test]
+    fn factory_vtable_slots_match_dxgi_layout() {
+        // EnumAdapters must serve the adapter: answering NOT_FOUND for index 0
+        // left the engine with zero adapters and it reported the feature
+        // level as unsupported. Layout: IDXGIFactory 7=EnumAdapters,
+        // IDXGIFactory1 12=EnumAdapters1, IDXGIFactory5 26=CheckFeatureSupport,
+        // IDXGIFactory6 27=EnumAdapterByGpuPreference.
+        assert_eq!(super::SLOT_ENUM_ADAPTERS, 7);
+        assert_eq!(super::SLOT_ENUM_ADAPTERS1, 12);
+        assert_eq!(super::SLOT_FACTORY_CHECK_FEATURE, 28);
+        assert_eq!(super::SLOT_ENUM_BY_GPU_PREFERENCE, 29);
+        // Graphics init QIs IDXGIFactory6 and has NO fallback: rejecting it
+        // left zero adapters and the feature-level msgbox. Accept Factory6.
+        let (d0, d1) = super::iid_of(
+            0xc1b6_694f, 0xff09, 0x44a9,
+            [0xb0, 0x3c, 0x77, 0x90, 0x0a, 0x0a, 0x1d, 0x17],
+        );
+        assert!(super::is_known_iid(d0, d1));
+        // Adapter slot 10 is IDXGIAdapter1::GetDesc1: the engine reads
+        // DXGI_ADAPTER_DESC1.Flags (+0x130) and drops the adapter when the
+        // SOFTWARE bit is set. A zeroing stub that only cleared 0x100 bytes
+        // left stack garbage in Flags and the only adapter was rejected.
+        assert_eq!(super::SLOT_ADAPTER_GET_DESC1, 10);
+    }
 }
