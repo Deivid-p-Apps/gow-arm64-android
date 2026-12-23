@@ -906,8 +906,12 @@ unsafe fn xmm_mem_width(c: &GowCpu) -> u64 {
 pub unsafe extern "C" fn gow_load_xmm(cpu: *mut GowCpu, reg: u32, addr: u64) {
     let c = &mut *cpu;
     if !plausible_mem(addr, 16) {
-        crate::glog!("[gow.badload] load_xmm reg={reg} addr=0x{addr:x} rva=0x{:x} rsp=0x{:x} rcx=0x{:x} rax=0x{:x}",
-            c.rip.wrapping_sub(c.image_base), c.gpr.rsp, c.gpr.rcx, c.gpr.rax);
+        // Rate-limit per RVA: an uncapped loop here wrote 388MB of log and
+        // filled /tmp (run72 abort).
+        if memfault_seen(c.rip.wrapping_sub(c.image_base), addr) {
+            crate::glog!("[gow.badload] load_xmm reg={reg} addr=0x{addr:x} rva=0x{:x} rsp=0x{:x} rcx=0x{:x} rax=0x{:x}",
+                c.rip.wrapping_sub(c.image_base), c.gpr.rsp, c.gpr.rcx, c.gpr.rax);
+        }
         c.xmm[reg as usize] = Xmm([0, 0]);
         return;
     }
@@ -928,10 +932,12 @@ pub unsafe extern "C" fn gow_store_xmm(cpu: *mut GowCpu, reg: u32, addr: u64) {
     // guest computed a bad pointer. Log the exact guest RVA and register state
     // instead of faulting, so the bug is visible.
     if !plausible_mem(addr, 16) {
-        crate::glog!(
-            "[gow.badstore] store_xmm reg={reg} addr=0x{addr:x} rva=0x{:x} rsp=0x{:x} rbp=0x{:x} rdi=0x{:x} rsi=0x{:x} rbx=0x{:x} rcx=0x{:x}",
-            c.rip.wrapping_sub(c.image_base), c.gpr.rsp, c.gpr.rbp, c.gpr.rdi, c.gpr.rsi, c.gpr.rbx, c.gpr.rcx
-        );
+        if memfault_seen(c.rip.wrapping_sub(c.image_base), addr) {
+            crate::glog!(
+                "[gow.badstore] store_xmm reg={reg} addr=0x{addr:x} rva=0x{:x} rsp=0x{:x} rbp=0x{:x} rdi=0x{:x} rsi=0x{:x} rbx=0x{:x} rcx=0x{:x}",
+                c.rip.wrapping_sub(c.image_base), c.gpr.rsp, c.gpr.rbp, c.gpr.rdi, c.gpr.rsi, c.gpr.rbx, c.gpr.rcx
+            );
+        }
         return;
     }
     match xmm_mem_width(c) {
