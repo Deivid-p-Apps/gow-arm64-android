@@ -306,7 +306,7 @@ impl OffscreenTarget {
             vertex_buffer,
             vertex_memory,
             vertex_capacity: capacity,
-            vertex_count: 3,
+            vertex_count: 0, // no test triangle: only guest geometry
             format,
             width,
             height,

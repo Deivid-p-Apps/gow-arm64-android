@@ -839,7 +839,15 @@ fn make_d3d11_context() -> u64 {
     // State-setting calls succeed as no-ops (the renderer keeps its own default
     // state); draw calls succeed so the engine's command stream advances.
     let ok = || hostcall::register(|cpu| unsafe { (*cpu).gpr.rax = S_OK; });
-    let draw = hostcall::register(|cpu| unsafe { (*cpu).gpr.rax = S_OK; });
+    let draw = hostcall::register(|cpu| unsafe {
+        let c = &mut *cpu;
+        static DRAWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = DRAWS.fetch_add(1, Ordering::Relaxed);
+        if n < 10 || n % 1000 == 0 {
+            crate::glog!("[gow.vk.native.d3d11] Draw #{n} a1={} a2={} a3={}", arg(c,1), arg(c,2), arg(c,3));
+        }
+        c.gpr.rax = S_OK;
+    });
     let clear_rtv = hostcall::register(|cpu| unsafe {
         // ClearRenderTargetView(this, pRTV, RGBA*): feed the real clear
         // colour to the native renderer so Present shows the guest frame.
