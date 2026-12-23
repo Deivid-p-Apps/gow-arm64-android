@@ -139,8 +139,12 @@ unsafe fn arg(c: *const GowCpu, n: usize) -> u64 {
 }
 
 unsafe fn store_out(p: u64, v: u64) {
-    if p != 0 {
+    // Guest out-pointers are untrusted: a wild one segfaulted the host in
+    // make_create_handler after 1394 successful creates. Validate first.
+    if p != 0 && crate::dispatch::plausible_mem(p, 8) {
         *(p as *mut u64) = v;
+    } else if p != 0 {
+        crate::glog!("[gow.vk.native.d3d11] store_out wild p=0x{p:x} v=0x{v:x} (dropped)");
     }
 }
 
@@ -578,6 +582,11 @@ fn make_create_handler(slot: usize) -> u64 {
         let c = &mut *cpu;
         let out_idx = create_out_arg(slot).unwrap_or(3);
         let out = arg(c, out_idx);
+        if out == 0 || !crate::dispatch::plausible_mem(out, 8) {
+            crate::glog!("[gow.vk.native.d3d11] Create slot={slot} wild out=0x{out:x} args=[0x{:x} 0x{:x} 0x{:x} 0x{:x} 0x{:x} 0x{:x}] rip=0x{:x}",
+                arg(c,0), arg(c,1), arg(c,2), arg(c,3), arg(c,4), arg(c,5),
+                c.rip.wrapping_sub(c.image_base));
+        }
         let vt = state().lock().unwrap().resource_vt;
         let obj = make_com_object(vt);
         store_out(out, obj);
