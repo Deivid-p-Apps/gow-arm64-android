@@ -21,8 +21,10 @@ pub unsafe fn call(cpu: *mut GowCpu, func: &str) -> bool {
     let ret = match func {
         // --- memory (vcruntime140) ---
         "memcpy" | "memmove" => {
+            // memcpy(dst=a0, src=a1, n=a2): copy src -> dst. This was
+            // reversed (dst -> src), corrupting both buffers.
             if plausible_mem(a0, a2) && plausible_mem(a1, a2) {
-                std::ptr::copy(a0 as *const u8, a1 as *mut u8, a2 as usize);
+                std::ptr::copy(a1 as *const u8, a0 as *mut u8, a2 as usize);
             }
             a0
         }
@@ -354,41 +356,67 @@ pub unsafe fn call(cpu: *mut GowCpu, func: &str) -> bool {
         // --- environment / locale / narrow-wide conversion ---
         // These were logged "unimplemented" during boot. Returning 0 for getenv
         // is correct (no env vars set); the conversions must not leave RAX as
-        // garbage. wcstombs(wchar* src, char* dst, size_t n) is RCX/RDX/R8.
+        // garbage.
         "getenv" | "_wgetenv" => 0,
-        "wcstombs" | "wcstombs_s" => {
-            // Convert the wide string at a0 into the byte buffer at a1, up to a2
-            // bytes, NUL-terminated. Returns the count written (not incl. NUL).
-            if !plausible_mem(a1, 1) { 0 } else {
+        // C signatures: wcstombs(char* dst, const wchar_t* src, size_t n)
+        // and mbstowcs(wchar_t* dst, const char* src, size_t n) — dst is a0.
+        // The previous handler read src from a0 and wrote to a1, corrupting
+        // the wide path buffer in the f_40ef50 boot path.
+        "wcstombs" => {
+            if !plausible_mem(a0, 1) { 0 } else {
                 let mut n = 0u64;
-                let mut i = 0u64;
-                while n + 1 < a2 && plausible_mem(a0 + i * 2, 2) {
-                    let w = *((a0 + i * 2) as *const u16);
+                while n + 1 < a2 && plausible_mem(a1 + n * 2, 2) {
+                    let w = *((a1 + n * 2) as *const u16);
                     if w == 0 { break; }
-                    // ASCII-range only; anything else becomes '?'.
                     let ch = if w < 0x80 { w as u8 } else { b'?' };
-                    *((a1 + n) as *mut u8) = ch;
-                    n += 1; i += 1;
+                    *((a0 + n) as *mut u8) = ch;
+                    n += 1;
                 }
-                *((a1 + n) as *mut u8) = 0;
+                *((a0 + n) as *mut u8) = 0;
                 n
             }
         }
-        "mbstowcs" | "mbstowcs_s" => {
-            // Convert the narrow string at a0 into the wide buffer at a1, up to
-            // a2 wide chars, NUL-terminated. Returns the count written.
-            if !plausible_mem(a1, 2) { 0 } else {
+        "mbstowcs" => {
+            if !plausible_mem(a0, 2) { 0 } else {
                 let mut n = 0u64;
-                let mut i = 0u64;
-                while n + 1 < a2 && plausible_mem(a0 + i, 1) {
-                    let ch = *((a0 + i) as *const u8);
+                while n + 1 < a2 && plausible_mem(a1 + n, 1) {
+                    let ch = *((a1 + n) as *const u8);
                     if ch == 0 { break; }
-                    *((a1 + n * 2) as *mut u16) = ch as u16;
-                    n += 1; i += 1;
+                    *((a0 + n * 2) as *mut u16) = ch as u16;
+                    n += 1;
                 }
-                *((a1 + n * 2) as *mut u16) = 0;
+                *((a0 + n * 2) as *mut u16) = 0;
                 n
             }
+        }
+        // _s variants: wcstombs_s(size_t* pRet, char* dst, size_t dstSize,
+        // const wchar_t* src, size_t count); mbstowcs_s analogous.
+        "wcstombs_s" | "mbstowcs_s" => {
+            let wide_src = func == "wcstombs_s";
+            let (dst, dst_size, src) = (a1, a2, a3);
+            let mut n = 0u64;
+            if plausible_mem(dst, 1) {
+                while n + 1 < dst_size {
+                    let ch: u16 = if wide_src {
+                        if !plausible_mem(src + n * 2, 2) { break; }
+                        *((src + n * 2) as *const u16)
+                    } else {
+                        if !plausible_mem(src + n, 1) { break; }
+                        *((src + n) as *const u8) as u16
+                    };
+                    if ch == 0 { break; }
+                    if wide_src {
+                        *((dst + n) as *mut u8) = if ch < 0x80 { ch as u8 } else { b'?' };
+                    } else if plausible_mem(dst + n * 2, 2) {
+                        *((dst + n * 2) as *mut u16) = ch;
+                    }
+                    n += 1;
+                }
+                if wide_src { *((dst + n) as *mut u8) = 0; }
+                else if plausible_mem(dst + n * 2, 2) { *((dst + n * 2) as *mut u16) = 0; }
+            }
+            if plausible_mem(a0, 8) { *(a0 as *mut u64) = n; }
+            0 // errno_t success
         }
         _ => return false,
     };

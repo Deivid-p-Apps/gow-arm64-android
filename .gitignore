@@ -43,3 +43,6 @@ game_build_done.txt
 libgow_game.so
 syms.txt
 shards.tar.gz
+
+# Host harness build output (generated game code)
+/hostboot/

@@ -316,3 +316,15 @@ correto; ambos chegam ao mesmo bloqueio.
 
 Diagnóstico descartado: `GetModuleFileNameW`/`getenv` no `f_40ef50` funcionam; a
 duplicação do corpo do `_beginthreadex` em 4 funções já existia antes de D042.
+
+## D044 — nop de alinhamento no fim do chunk é fall-through (causa raiz do D043)
+O chunk `.pdata` `[0x40efc2,0x40f1c0)` termina com `mov [rax+rdi],r14b` +
+`nop` de 8 bytes. `chunk_continues` só seguia a cadeia se a última instrução
+real terminasse exatamente no fim do chunk, então `f_40ef50` retornava em C
+antes de registrar os managers (`[0x141188b08]` ficava 0) e criar a Async
+FileIO Worker — o pump do main girava com `this=0`. Correção: `nop` final
+conta como atravessável (só `int3` é padding), nos dois lugares do lifter.
+Lift: 6.590.529 -> 6.624.572 instruções (+34.043 recuperadas em todo o
+binário). Reproduzido e verificado no host x86_64 (llvmpipe, backend
+nativo): boot passa do registro e para no próximo bloqueador, loop em
+`0x4af160-0x4af187` após o `_initterm`.

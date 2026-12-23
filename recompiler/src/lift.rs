@@ -413,8 +413,16 @@ pub fn lift(pe: &PeImage, out_dir: &std::path::Path) -> Result<LiftOutput> {
             d.decode_out(&mut insn);
             if insn.is_invalid() { break; }
             let m = insn.mnemonic();
-            if !matches!(m, iced_x86::Mnemonic::Int3 | iced_x86::Mnemonic::Nop) {
+            // A trailing alignment `nop` is executable fall-through, not
+            // padding: the boot path of f_40ef50 ends `mov [rax+rdi],r14b`
+            // + 8-byte nop at the chunk boundary, and execution continues
+            // into the next chunk (manager registration). Counting only
+            // real instructions truncated the function in C and the
+            // JobManager global stayed 0 (D043). `int3` stays padding.
+            if m != iced_x86::Mnemonic::Int3 {
                 last_end = (insn.ip() + insn.len() as u64 - pe.image_base) as u32;
+            }
+            if !matches!(m, iced_x86::Mnemonic::Int3 | iced_x86::Mnemonic::Nop) {
                 last_m = m;
             }
         }
@@ -511,9 +519,14 @@ pub fn lift(pe: &PeImage, out_dir: &std::path::Path) -> Result<LiftOutput> {
             writeln!(sc, "  /* 0x{rva:x}: {text} */")?;
             emit(&mut sc, &insn, image_base, &iat, &starts, entry_rva, range_end, &entries, &mut unimpl, &mut unimpl_instances)?;
             let m = insn.mnemonic();
-            if !matches!(m, iced_x86::Mnemonic::Int3 | iced_x86::Mnemonic::Nop) {
+            if m != iced_x86::Mnemonic::Int3 {
+                // End including trailing alignment nops (fall-through, see
+                // chunk_continues); terminator judged on the last real insn.
                 let end = (insn.ip() + insn.len() as u64).wrapping_sub(image_base) as u32;
-                last_real = Some((m, end));
+                let term_m = if m == iced_x86::Mnemonic::Nop {
+                    last_real.map(|(pm, _)| pm).unwrap_or(m)
+                } else { m };
+                last_real = Some((term_m, end));
             }
         }
         if let Some((m, end)) = last_real {
