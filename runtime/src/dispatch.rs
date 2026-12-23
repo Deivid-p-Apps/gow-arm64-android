@@ -1346,7 +1346,7 @@ pub unsafe extern "C" fn gow_call_ptr(cpu: *mut GowCpu, target_va: u64) {
         let this = c.gpr.rcx;
         let r = crate::graphics::GraphicsBridge::call_addr_raw(target_va as usize, cpu);
         let c = &mut *cpu;
-        if com_trace_seen(target_va) {
+        if com_trace_seen(target_va) || std::env::var_os("GOW_COM_TRACE").is_some() {
             crate::glog!("[gow.com] host-call @{target_va:#x} this={this:#x} -> rax={r:#x} from rva={:#x}",
                 c.rip.wrapping_sub(c.image_base));
         }
@@ -1412,7 +1412,7 @@ pub unsafe extern "C" fn gow_call_indirect(cpu: *mut GowCpu, target_va: u64) {
         let this = c.gpr.rcx;
         let r = crate::graphics::GraphicsBridge::call_addr_raw(target_va as usize, cpu);
         let c = &mut *cpu;
-        if com_trace_seen(target_va) {
+        if com_trace_seen(target_va) || std::env::var_os("GOW_COM_TRACE").is_some() {
             crate::glog!("[gow.com] host-call @{target_va:#x} this={this:#x} -> rax={r:#x} from rva={:#x}",
                 c.rip.wrapping_sub(c.image_base));
         }
