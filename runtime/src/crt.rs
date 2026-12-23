@@ -328,7 +328,15 @@ pub unsafe fn call(cpu: *mut GowCpu, func: &str) -> bool {
             p as u64
         }
         "_initialize_narrow_environment" | "_configure_narrow_argv" => 0,
-        "_invalid_parameter_noinfo" | "_invalid_parameter_noinfo_noreturn" => 0,
+        "_invalid_parameter_noinfo" => 0,
+        // abort/_invalid_parameter_noinfo_noreturn must not return: Lua
+        // panic handler called abort, we returned, error cascade ran on
+        // destroyed state and spun in luaV_execute with L=string ptr.
+        "abort" | "_invalid_parameter_noinfo_noreturn" => {
+            crate::glog!("[gow.crt] {func}() caller_rva=0x{:x} -> exiting",
+                crate::crashlog::current_rva());
+            std::process::exit(134);
+        }
         "_seh_filter_exe" | "_seh_filter_dll" => 0,
         "__sys_nerr" => 0,
         // errno accessors: return the ADDRESS of a stable per-process int (the

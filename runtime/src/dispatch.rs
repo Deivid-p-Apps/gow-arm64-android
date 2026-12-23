@@ -1287,7 +1287,7 @@ pub unsafe extern "C" fn gow_call_ptr(cpu: *mut GowCpu, target_va: u64) {
         c.missing_indirect_calls += 1;
         let should_log = {
             let mut seen = misscall_seen().lock().unwrap();
-            seen.len() < 64 && seen.insert(target_va)
+            seen.len() < 256 && seen.insert(target_va ^ (c.rip.wrapping_sub(c.image_base) << 1))
         };
         if should_log {
             crate::glog!("[gow.MISSCALL] indirect target_va=0x{target_va:x} (rva would be 0x{:x}) from rva=0x{:x}",
@@ -1341,7 +1341,7 @@ pub unsafe extern "C" fn gow_call_indirect(cpu: *mut GowCpu, target_va: u64) {
         // hot error loop). Each distinct target logs once, capped at 64.
         let should_log = {
             let mut seen = misscall_seen().lock().unwrap();
-            seen.len() < 64 && seen.insert(target_va)
+            seen.len() < 256 && seen.insert(target_va ^ (c.rip.wrapping_sub(c.image_base) << 1))
         };
         if should_log {
             // Include the calling function's RVA: with the target address
