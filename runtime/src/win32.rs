@@ -304,6 +304,23 @@ impl ImportResolver {
                 c.gpr.rax = n as u64;
                 true
             }
+            ("kernel32.dll", "OutputDebugStringW") | ("kernel32.dll", "OutputDebugStringA") => {
+                crate::glog!("[gow.debugstr] {}", read_cstr(a0, func.ends_with('W')));
+                true
+            }
+            ("ole32.dll", "StringFromGUID2") => {
+                // (rguid, lpsz, cchMax): write "{00000000-0000-0000-0000-000000000000}"
+                let s = "{00000000-0000-0000-0000-000000000000}";
+                let n = s.len().min((a2 as usize).saturating_sub(1));
+                if okp(a1, ((n + 1) * 2) as u64) {
+                    for (i, ch) in s.bytes().take(n).enumerate() {
+                        *((a1 as *mut u16).add(i)) = ch as u16;
+                    }
+                    *((a1 as *mut u16).add(n)) = 0;
+                }
+                c.gpr.rax = (n + 1) as u64;
+                true
+            }
             ("kernel32.dll", "GetFileTime") => {
                 // (handle, creation, access, write): zero FILETIMEs + TRUE.
                 for p in [a1, a2, a3] {
