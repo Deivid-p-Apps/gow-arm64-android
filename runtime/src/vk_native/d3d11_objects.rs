@@ -556,6 +556,18 @@ fn resource_descs() -> &'static Mutex<std::collections::HashMap<u64, [u8; 0x60]>
     M.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
 }
 
+/// Backing bytes per buffer resource (initial data + Map writes).
+fn resource_data() -> &'static Mutex<std::collections::HashMap<u64, Vec<u8>>> {
+    static M: OnceLock<Mutex<std::collections::HashMap<u64, Vec<u8>>>> = OnceLock::new();
+    M.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
+
+/// IA state: bound vertex buffer object + stride/offset.
+fn ia_state() -> &'static Mutex<(u64, u32, u32)> {
+    static M: OnceLock<Mutex<(u64, u32, u32)>> = OnceLock::new();
+    M.get_or_init(|| Mutex::new((0, 0, 0)))
+}
+
 fn make_resource_vtable() -> u64 {
     // Generic ID3D11Resource/View/State: QI/AddRef/Release, GetDevice (3),
     // GetPrivateData/SetPrivateData/SetPrivateDataInterface (4/5/6),
@@ -616,6 +628,23 @@ fn make_create_handler(slot: usize) -> u64 {
             let mut d = [0u8; 0x60];
             std::ptr::copy_nonoverlapping(desc_ptr as *const u8, d.as_mut_ptr(), 0x60);
             resource_descs().lock().unwrap().insert(obj, d);
+        }
+        if slot == 3 {
+            // CreateBuffer(desc, initial, out): desc.ByteWidth, initial.pSysMem
+            let byte_width = if desc_ptr != 0 && crate::dispatch::plausible_mem(desc_ptr, 4) {
+                *(desc_ptr as *const u32) as usize
+            } else { 0 };
+            if byte_width > 0 && byte_width <= (64 << 20) {
+                let mut data = vec![0u8; byte_width];
+                let initial = arg(c, 2);
+                if initial != 0 && crate::dispatch::plausible_mem(initial, 8) {
+                    let src = *(initial as *const u64);
+                    if src != 0 && crate::dispatch::plausible_mem(src, byte_width as u64) {
+                        std::ptr::copy_nonoverlapping(src as *const u8, data.as_mut_ptr(), byte_width);
+                    }
+                }
+                resource_data().lock().unwrap().insert(obj, data);
+            }
         }
         store_out(out, obj);
         crate::glog!("[gow.vk.native.d3d11] ID3D11Device::Create slot={slot} -> 0x{obj:x}");
@@ -874,6 +903,27 @@ fn make_d3d11_context() -> u64 {
         if n < 10 || n % 1000 == 0 {
             crate::glog!("[gow.vk.native.d3d11] Draw #{n} a1={} a2={} a3={}", arg(c,1), arg(c,2), arg(c,3));
         }
+        // Feed bound vertex buffer positions (first 3 floats/vertex) to
+        // the native pipeline as white geometry.
+        let (vb, stride, offset) = *ia_state().lock().unwrap();
+        if vb != 0 && stride >= 12 {
+            if let Some(data) = resource_data().lock().unwrap().get(&vb) {
+                let count = (arg(c, 1) as usize).min(256);
+                let mut verts: Vec<[f32; 5]> = Vec::new();
+                for i in 0..count {
+                    let base = offset as usize + i * stride as usize;
+                    if base + 12 > data.len() { break; }
+                    let f = |o: usize| f32::from_le_bytes(data[base+o..base+o+4].try_into().unwrap());
+                    let (x, y) = (f(0), f(4));
+                    if x.is_finite() && y.is_finite() && x.abs() <= 2.0 && y.abs() <= 2.0 {
+                        verts.push([x, y, 1.0, 1.0, 1.0]);
+                    }
+                }
+                if verts.len() >= 3 {
+                    crate::vk_native::bridge::draw_triangle_strip_vertices(verts);
+                }
+            }
+        }
         c.gpr.rax = S_OK;
     });
     let clear_rtv = hostcall::register(|cpu| unsafe {
@@ -894,19 +944,46 @@ fn make_d3d11_context() -> u64 {
     });
     let om_set = hostcall::register(|cpu| unsafe { (*cpu).gpr.rax = S_OK; });
     let map = hostcall::register(|cpu| unsafe {
-        // Map(this, resource, subresource, type, flags, D3D11_MAPPED_SUBRESOURCE*):
-        // hand back a zeroed 16 MiB scratch so uploads write somewhere real.
+        // Map(this, resource, subresource, type, flags, out*): hand back
+        // the resource's own backing bytes when we have them.
         let c = &mut *cpu;
         let out = arg(c, 5);
-        static SCRATCH: OnceLock<usize> = OnceLock::new();
-        let base = *SCRATCH.get_or_init(|| {
-            let v = vec![0u8; 16 << 20].into_boxed_slice();
-            Box::leak(v).as_ptr() as usize
-        });
-        if out != 0 {
-            *(out as *mut u64) = base as u64;
+        let resource = arg(c, 1);
+        let mut data = resource_data().lock().unwrap();
+        let base = match data.get_mut(&resource) {
+            Some(v) => v.as_mut_ptr() as u64,
+            None => {
+                static SCRATCH: OnceLock<usize> = OnceLock::new();
+                *SCRATCH.get_or_init(|| {
+                    let v = vec![0u8; 16 << 20].into_boxed_slice();
+                    Box::leak(v).as_ptr() as usize
+                }) as u64
+            }
+        };
+        if out != 0 && crate::dispatch::plausible_mem(out, 16) {
+            *(out as *mut u64) = base;
             *((out as *mut u32).add(2)) = 4096;
             *((out as *mut u32).add(3)) = 4096;
+        }
+        c.gpr.rax = S_OK;
+    });
+    let ia_vb = hostcall::register(|cpu| unsafe {
+        // IASetVertexBuffers(this, StartSlot, NumBuffers, ppVBs, pStrides, pOffsets)
+        let c = &mut *cpu;
+        let (pp, strides, offsets) = (arg(c, 3), arg(c, 4), arg(c, 5));
+        if pp != 0 && crate::dispatch::plausible_mem(pp, 8) {
+            let vb = *(pp as *const u64);
+            let stride = if strides != 0 && crate::dispatch::plausible_mem(strides, 4) {
+                *(strides as *const u32)
+            } else { 0 };
+            let offset = if offsets != 0 && crate::dispatch::plausible_mem(offsets, 4) {
+                *(offsets as *const u32)
+            } else { 0 };
+            *ia_state().lock().unwrap() = (vb, stride, offset);
+            static LOGGED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            if LOGGED.fetch_add(1, Ordering::Relaxed) < 5 {
+                crate::glog!("[gow.vk.native.d3d11] IASetVertexBuffers vb=0x{vb:x} stride={stride} offset={offset}");
+            }
         }
         c.gpr.rax = S_OK;
     });
@@ -921,7 +998,7 @@ fn make_d3d11_context() -> u64 {
             (12, draw),      // DrawIndexed
             (13, draw),      // Draw
             (17, ok()),      // IASetInputLayout
-            (18, ok()),      // IASetVertexBuffers
+            (18, ia_vb),     // IASetVertexBuffers
             (19, ok()),      // IASetIndexBuffer
             (20, draw),      // DrawIndexedInstanced
             (21, draw),      // DrawInstanced
