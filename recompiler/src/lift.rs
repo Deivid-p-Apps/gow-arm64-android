@@ -727,8 +727,20 @@ fn emit(c: &mut String, insn: &Instruction, image_base: u64, iat: &std::collecti
                     None => { trap(c, insn, image_base, unimpl, un)?; }
                 }
             } else {
+                // `jmp reg` is usually a switch jump table into a case label
+                // inside this same function. Those labels are not function
+                // entries, so routing through gow_call_indirect queued the
+                // target and returned to the caller with callee-saved
+                // registers clobbered and the epilogue skipped (f_9a5840).
+                // Dispatch to the in-function label directly.
                 match operand_read(insn, 0, image_base) {
-                    Some(e) => writeln!(c, "  gow_call_indirect(cpu, (uint64_t)({e})); return;")?,
+                    Some(e) => {
+                        writeln!(c, "  {{ uint64_t _t = (uint64_t)({e}); switch (_t - 0x{image_base:x}ull) {{")?;
+                        for &st in starts.iter() {
+                            writeln!(c, "    case 0x{st:x}u: goto L_{st:x};")?;
+                        }
+                        writeln!(c, "    default: gow_call_indirect(cpu, _t); return; }} }}")?;
+                    }
                     None => { trap(c, insn, image_base, unimpl, un)?; }
                 }
             }
