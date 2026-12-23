@@ -1390,6 +1390,47 @@ impl ImportResolver {
                 c.gpr.rax = if h == crate::fileio::INVALID_HANDLE { 0 } else { h };
                 true
             }
+            // fd family: FILE* already is the FileTable id, so fd = same id.
+            // Missing _fileno/_read/_filelengthi64 returned 0 silently and
+            // every Async FileIO read failed size validation (R_System.wad).
+            (dll, "_fileno") | (dll, "_get_osfhandle") if dll.starts_with("api-ms-win-crt-") => {
+                c.gpr.rax = a0;
+                true
+            }
+            (dll, "_read") if dll.starts_with("api-ms-win-crt-") => {
+                let count = (a2 as usize).min(64 * 1024 * 1024);
+                let mut buf = vec![0u8; count];
+                let n = self.files.read(a0, &mut buf) as usize;
+                if n > 0 && okp(a1, n as u64) {
+                    std::ptr::copy_nonoverlapping(buf.as_ptr(), a1 as *mut u8, n);
+                }
+                c.gpr.rax = n as u64;
+                true
+            }
+            (dll, "_write") if dll.starts_with("api-ms-win-crt-") => {
+                let count = (a2 as usize).min(64 * 1024 * 1024);
+                let n = if count > 0 && okp(a1, count as u64) {
+                    self.files.write(a0, std::slice::from_raw_parts(a1 as *const u8, count))
+                } else { 0 };
+                c.gpr.rax = n as u64;
+                true
+            }
+            (dll, "_filelengthi64") if dll.starts_with("api-ms-win-crt-") => {
+                c.gpr.rax = self.files.size(a0);
+                true
+            }
+            (dll, "_lseeki64") if dll.starts_with("api-ms-win-crt-") => {
+                c.gpr.rax = self.files.seek(a0, a1 as i64, a2 as u32);
+                true
+            }
+            (dll, "_telli64") if dll.starts_with("api-ms-win-crt-") => {
+                c.gpr.rax = self.files.seek(a0, 0, 1);
+                true
+            }
+            (dll, "_close") if dll.starts_with("api-ms-win-crt-") => {
+                c.gpr.rax = if self.files.close(a0) { 0 } else { u64::MAX };
+                true
+            }
             (dll, "fclose") if dll.starts_with("api-ms-win-crt-") => {
                 c.gpr.rax = if self.files.close(a0) { 0 } else { u64::MAX };
                 true
