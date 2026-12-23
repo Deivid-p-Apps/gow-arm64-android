@@ -82,18 +82,54 @@ impl FileTable {
         // strip the game-dir prefix instead of nesting it.
         let gd = self.game_dir.to_string_lossy().replace('\\', "/");
         if let Some(rest) = p.strip_prefix(&format!("{gd}/")) {
-            return self.game_dir.join(rest);
+            return Self::resolve_case(&self.game_dir.join(rest));
         }
         // .../GodOfWar/<rest> from any root: anchor at GodOfWar/.
         if let Some(idx) = p.find("/GodOfWar/") {
-            return self.game_dir.join(&p[idx + 1..]);
+            return Self::resolve_case(&self.game_dir.join(&p[idx + 1..]));
         }
         // Strip a drive letter (C: etc.) and any leading slashes.
         if p.len() >= 2 && p.as_bytes()[1] == b':' {
             p = p[2..].to_string();
         }
         let p = p.trim_start_matches('/');
-        self.game_dir.join(p)
+        Self::resolve_case(&self.game_dir.join(p))
+    }
+
+    /// Windows paths are case-insensitive; the host fs is not. The engine
+    /// asks for R_System.wad, the file is r_system.wad. If the exact path
+    /// does not exist, walk components matching case-insensitively.
+    fn resolve_case(path: &std::path::Path) -> PathBuf {
+        if path.exists() {
+            return path.to_path_buf();
+        }
+        let mut cur = PathBuf::new();
+        for comp in path.components() {
+            let cand = cur.join(comp.as_os_str());
+            if cand.exists() {
+                cur = cand;
+                continue;
+            }
+            let want = comp.as_os_str().to_string_lossy().to_lowercase();
+            let mut found = None;
+            if let Ok(rd) = std::fs::read_dir(if cur.as_os_str().is_empty() {
+                std::path::Path::new(".")
+            } else {
+                &cur
+            }) {
+                for e in rd.flatten() {
+                    if e.file_name().to_string_lossy().to_lowercase() == want {
+                        found = Some(e.path());
+                        break;
+                    }
+                }
+            }
+            match found {
+                Some(f) => cur = f,
+                None => return path.to_path_buf(),
+            }
+        }
+        cur
     }
 
     /// The configured game directory (host path). Used by handlers that must
