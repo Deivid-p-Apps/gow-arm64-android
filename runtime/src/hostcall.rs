@@ -85,13 +85,23 @@ pub unsafe fn call(addr: u64, cpu: *mut GowCpu) -> bool {
 /// given indices, with unused slots filled by a shared "not implemented" thunk.
 /// Returns the address of the vtable allocation (leaked, lives for the process).
 pub fn build_vtable(slots: &[(usize, u64)], len: usize) -> u64 {
-    let notimpl = register(|cpu| {
-        unsafe {
-            crate::glog!("[gow.com] unimplemented COM method called (returning E_NOTIMPL)");
+    // Per-slot notimpl so the log names the exact method slot called.
+    let mut vt = Vec::with_capacity(len);
+    for slot in 0..len {
+        vt.push(register(move |cpu| unsafe {
+            static SEEN: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<(u64, usize)>>> =
+                std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+            let this = (*cpu).gpr.rcx;
+            let vt_ptr = if this != 0 && crate::dispatch::plausible_mem(this, 8) {
+                *(this as *const u64)
+            } else { 0 };
+            if SEEN.lock().unwrap().insert((vt_ptr, slot)) {
+                crate::glog!("[gow.com] unimplemented COM slot={slot} this=0x{this:x} vtable=0x{vt_ptr:x} caller_rva=0x{:x} (E_NOTIMPL)",
+                    (*cpu).rip.wrapping_sub((*cpu).image_base));
+            }
             (*cpu).gpr.rax = 0x8000_4001; // E_NOTIMPL
-        }
-    });
-    let mut vt = vec![notimpl; len];
+        }));
+    }
     for (idx, addr) in slots {
         if *idx < len {
             vt[*idx] = *addr;
