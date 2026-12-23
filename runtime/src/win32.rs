@@ -612,14 +612,30 @@ impl ImportResolver {
             ("user32.dll", "EnumDisplayMonitors") => { c.gpr.rax = 0; true }
             ("user32.dll", "EnumDisplayDevicesA") | ("user32.dll", "EnumDisplayDevicesW") => { c.gpr.rax = 0; true }
             ("user32.dll", "EnumDisplaySettingsA") | ("user32.dll", "EnumDisplaySettingsW") => {
-                if okp(a2, 220) {                           // DEVMODEA/W
-                    std::ptr::write_bytes(a2 as *mut u8, 0, 220);
-                    *((a2 + 72) as *mut u32) = 1280;        // dmPelsWidth
-                    *((a2 + 76) as *mut u32) = 720;         // dmPelsHeight
-                    *((a2 + 80) as *mut u32) = 32;          // dmBitsPerPel
-                    *((a2 + 84) as *mut u32) = 60;          // dmDisplayFrequency
+                // (device, iModeNum, lpDevMode). Must return FALSE past the
+                // last mode: always-TRUE made the engine enumerate forever
+                // (sample stuck at 0x40358b counting modes into the tens of
+                // millions). -1/-2 = current/registry settings.
+                const MODES: [(u32, u32, u32); 6] = [
+                    (1280, 720, 60), (1920, 1080, 60), (2560, 1440, 60),
+                    (3840, 2160, 60), (1920, 1080, 120), (1280, 720, 120),
+                ];
+                let mode = a1 as u32 as i32;
+                let idx = if mode < 0 { 1 } else { mode as usize };
+                if idx >= MODES.len() {
+                    c.gpr.rax = 0;
+                } else {
+                    let (w, h, hz) = MODES[idx];
+                    if okp(a2, 220) {                       // DEVMODEA/W
+                        std::ptr::write_bytes(a2 as *mut u8, 0, 220);
+                        *((a2 + 72) as *mut u32) = w;       // dmPelsWidth
+                        *((a2 + 76) as *mut u32) = h;       // dmPelsHeight
+                        *((a2 + 80) as *mut u32) = 32;      // dmBitsPerPel
+                        *((a2 + 84) as *mut u32) = hz;      // dmDisplayFrequency
+                    }
+                    c.gpr.rax = 1;
                 }
-                c.gpr.rax = 1; true
+                true
             }
             ("user32.dll", "GetWindowPlacement") | ("user32.dll", "SetWindowPlacement") => { c.gpr.rax = 1; true }
             ("user32.dll", "BeginPaint") => { c.gpr.rax = 0; true }
