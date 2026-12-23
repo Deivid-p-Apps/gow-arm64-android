@@ -1061,7 +1061,7 @@ fn refresh_maps() {
         let (Some(range), Some(perms)) = (it.next(), it.next()) else { continue };
         // Only regions the guest may write (heap/stack/anon/data). A PROT_NONE
         // guard page (---p) or an execute-only/text page is not writable.
-        if !(perms.starts_with("rw") || perms.starts_with("r-")) {
+        if !perms.starts_with("rw") {
             continue;
         }
         let Some((lo, hi)) = range.split_once('-') else { continue };

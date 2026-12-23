@@ -795,11 +795,16 @@ pub fn xaudio2_create_vtable(engine: &'static AudioEngine) -> u64 {
 
     let create_master = hostcall::register(move |cpu| unsafe {
         let c = &mut *cpu;
-        // args: this(h), input_channels(dx), input_sample_rate(r8), flags(r9)
+        // (this, InputChannels, InputSampleRate, Flags, DeviceId,
+        //  pEffectChain, StreamCategory, ppMasteringVoice)
         let channels = c.gpr.rdx as u32;
         let rate = c.gpr.r8 as u32;
-        let _ = c.gpr.r9;
-        let _ = engine.create_master_voice(rate, channels);
+        let voice = engine.create_master_voice(rate, channels);
+        let obj = make_source_voice_object(engine, voice.max(1));
+        let out = *((c.gpr.rsp + 0x40) as *const u64);
+        if out != 0 && crate::dispatch::plausible_mem(out, 8) {
+            *(out as *mut u64) = obj;
+        }
         c.gpr.rax = 0; // S_OK
     });
 
@@ -811,12 +816,13 @@ pub fn xaudio2_create_vtable(engine: &'static AudioEngine) -> u64 {
         let voice = engine.create_source_voice(fmt);
         // Return an IXAudio2SourceVoice: an object handle + its own vtable.
         let obj = make_source_voice_object(engine, voice);
+        // (this, pSourceFormat, Flags, MaxFrequencyRatio, pCallback,
+        //  pSendList, pEffectChain, ppSourceVoice) — out is stack arg 8.
+        let out = *((c.gpr.rsp + 0x40) as *const u64);
+        if out != 0 && crate::dispatch::plausible_mem(out, 8) {
+            *(out as *mut u64) = obj;
+        }
         c.gpr.rax = 0; // S_OK
-        if c.gpr.rcx != 0 { /* out param not used here */ }
-        // The out pointer is the 2nd stack arg in some sigs; we also expose the
-        // voice id via the returned object pointer's table.
-        c.gpr.r8 = obj; // callers that use the last out-param slot
-        c.gpr.rax = obj; // and as the direct result for single-out forms
     });
 
     let start_engine = hostcall::register(|cpu| unsafe { (*cpu).gpr.rax = 0; });
