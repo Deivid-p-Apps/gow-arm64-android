@@ -1695,7 +1695,8 @@ pub unsafe extern "C" fn gow_set_gpr(cpu: *mut GowCpu, idx: i32, v: u64) {
 pub unsafe extern "C" fn gow_shift(cpu: *mut GowCpu, v: u64, n: u64, size_bits: u32, op: u32) -> u64 {
     let bits = size_bits.clamp(8, 64);
     let w = bits as u64;
-    let n = n % 64;
+    // x86 masks the count to 5 bits (6 in 64-bit mode).
+    let n = if bits == 64 { n & 63 } else { n & 31 };
     let mask = if bits == 64 { u64::MAX } else { (1u64 << bits) - 1 };
     let r = match op {
         0 => (v << n) & mask,                        // shl
@@ -1714,8 +1715,44 @@ pub unsafe extern "C" fn gow_shift(cpu: *mut GowCpu, v: u64, n: u64, size_bits: 
         }
         _ => v,
     };
-    let c = &mut *cpu;
-    let _ = c;
+    // Flags: shifts set CF (last bit out), SF/ZF/PF from the result and
+    // OF for count==1; AF is undefined. Leaving flags stale spun the
+    // log2 loop at 0xc73c30 (`shr eax,1 / jne`) forever once eax hit 0.
+    // Rotates only affect CF/OF. Count 0 leaves flags untouched.
+    if n != 0 {
+        let c = &mut *cpu;
+        let msb = 1u64 << (bits - 1);
+        let cf = match op {
+            0 => if n <= w { (v >> (w - n)) & 1 } else { 0 },
+            1 | 2 => if n <= w { (v >> (n - 1)) & 1 } else { 0 },
+            3 => r & 1,
+            4 => (r >> (bits - 1)) & 1,
+            _ => 0,
+        };
+        let mut f = c.flags & (!FLAG_MASK | DF);
+        if cf != 0 { f |= CF; }
+        if op <= 2 {
+            if r == 0 { f |= ZF; }
+            if r & msb != 0 { f |= SF; }
+            f |= parity(r);
+        } else {
+            f |= c.flags & (SF | ZF | PF);
+        }
+        if n == 1 {
+            let of = match op {
+                0 => ((r & msb) != 0) != (cf != 0),
+                1 => (v & msb) != 0,
+                2 => false,
+                3 => ((r & msb) != 0) != (cf != 0),
+                4 => ((r & msb) != 0) != ((r & (msb >> 1)) != 0),
+                _ => false,
+            };
+            if of { f |= OF; }
+        } else {
+            f |= c.flags & OF;
+        }
+        c.flags = f & FLAG_MASK | (c.flags & !FLAG_MASK);
+    }
     r
 }
 
