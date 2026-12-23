@@ -298,10 +298,14 @@ impl ThreadTable {
             let cpu = GowCpu::new(image_base, image_size);
             let c = Box::into_raw(cpu);
             for (rva, f) in map { (*c).func_map.insert(rva, f); }
+            // THREAD_ATTACH TLS callbacks before the thread proc, exactly
+            // like Windows: per-thread engine state registers here.
+            crate::dispatch::run_tls_callbacks(c, 2);
             (*c).gpr.rcx = param;
             log_line(&format!("[gow.thread] start rva=0x{start_rva:x} param=0x{param:x} caller_rva=0x{:x} tid={tid}",
                 crate::crashlog::current_rva()));
             crate::dispatch::gow_run(c, start_rva as u32);
+            crate::dispatch::run_tls_callbacks(c, 3);
             *finished.0.lock().unwrap() = true;
             finished.1.notify_all();
             drop(Box::from_raw(c));

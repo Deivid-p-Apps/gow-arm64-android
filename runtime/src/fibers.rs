@@ -37,11 +37,17 @@ struct Ctl {
     turn: Mutex<bool>,
     cv: Condvar,
     return_to: AtomicU64,
+    /// The fiber's GowCpu (0 until its host thread starts). SwitchToFiber
+    /// needs it to hand over the caller's TLS array: on Windows a fiber
+    /// shares the TEB/TLS of the thread executing it, so per-thread engine
+    /// registration (allocator pool index at TLS+0xc) must follow the
+    /// switch, not stay with the fiber's birth thread.
+    cpu: AtomicU64,
 }
 
 impl Ctl {
     fn new() -> Self {
-        Self { turn: Mutex::new(false), cv: Condvar::new(), return_to: AtomicU64::new(0) }
+        Self { turn: Mutex::new(false), cv: Condvar::new(), return_to: AtomicU64::new(0), cpu: AtomicU64::new(0) }
     }
 
     /// Block until this fiber is granted the baton, then consume it.
@@ -110,6 +116,7 @@ pub unsafe fn create(cpu: *mut GowCpu, start_rva: u64, param: u64) -> u64 {
     std::thread::spawn(move || {
         let cpu = GowCpu::new(image_base, image_size);
         let cp = Box::into_raw(cpu);
+        ctl.cpu.store(cp as u64, Ordering::Relaxed);
         for (k, f) in map { (*cp).func_map.insert(k, f); }
         (*cp).gpr.rcx = param;
         set_current(handle, ctl.clone());
@@ -133,8 +140,10 @@ pub unsafe fn create(cpu: *mut GowCpu, start_rva: u64, param: u64) -> u64 {
 
 /// ConvertThreadToFiber: give the calling thread a fiber handle so other fibers
 /// can switch back to it.
-pub fn convert_current() -> u64 {
-    current_or_convert().0
+pub unsafe fn convert_current(cpu: *mut GowCpu) -> u64 {
+    let (h, ctl) = current_or_convert();
+    ctl.cpu.store(cpu as u64, Ordering::Relaxed);
+    h
 }
 
 /// Is `handle` one of our fiber handles?
@@ -148,7 +157,7 @@ pub fn current_handle() -> u64 {
 }
 
 /// SwitchToFiber(lpFiber): suspend the calling fiber and resume `target`.
-pub fn switch(target: u64) {
+pub unsafe fn switch(cpu: *mut GowCpu, target: u64) {
     let (my_handle, my_ctl) = current_or_convert();
     if target == my_handle {
         return; // switching to self is a no-op
@@ -159,6 +168,22 @@ pub fn switch(target: u64) {
     };
     // Remember us so a target that returns can hand back.
     tc.return_to.store(my_handle, Ordering::Relaxed);
+    my_ctl.cpu.store(cpu as u64, Ordering::Relaxed);
+    // Hand the caller thread's TLS array to the target fiber (Windows
+    // semantics: TLS belongs to the executing thread). Wait briefly for
+    // the fiber's host thread to publish its CPU.
+    for _ in 0..5000 {
+        if tc.cpu.load(Ordering::Relaxed) != 0 { break; }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    let tcpu = tc.cpu.load(Ordering::Relaxed);
+    if tcpu != 0 && !cpu.is_null() {
+        let caller_tls = *(((*cpu).teb + 0x58) as *const u64);
+        let target_teb = (*(tcpu as *mut GowCpu)).teb;
+        if caller_tls != 0 && target_teb != 0 {
+            *((target_teb + 0x58) as *mut u64) = caller_tls;
+        }
+    }
     // Hand off: let the target run, then block until someone grants us again.
     tc.grant();
     my_ctl.wait_turn();

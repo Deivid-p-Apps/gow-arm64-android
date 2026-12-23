@@ -159,6 +159,11 @@ pub fn create_window(title: &str, width: i32, height: i32) -> u64 {
             h,
             SDL_WINDOW_SHOWN | SDL_WINDOW_VULKAN,
         );
+        // Headless/llvmpipe Vulkan may lack VK_KHR_surface: retry as a
+        // plain window so the guest still gets a real HWND + message pump.
+        let win = if win.is_null() {
+            (s.create_window)(ctitle.as_ptr(), 0, 0, w, h, SDL_WINDOW_SHOWN)
+        } else { win };
         if win.is_null() {
             let e = (s.get_error)();
             let msg = if e.is_null() { "unknown".into() } else {

@@ -188,6 +188,33 @@ fn tls_template_slot() -> &'static Mutex<Option<(u64, u32)>> {
 pub fn set_tls_template(va: u64, size: u32) {
     *tls_template_slot().lock().unwrap() = Some((va, size));
 }
+
+/// Guest TLS callback VAs from the PE, registered by the loader paths.
+/// Windows runs them with THREAD_ATTACH (2) on every new thread and
+/// THREAD_DETACH (3) at thread exit — the CRT/engine register per-thread
+/// state (allocator pool) there. Running them only on the main thread left
+/// every worker with a null pool.
+fn tls_callbacks_slot() -> &'static Mutex<Vec<u64>> {
+    static S: OnceLock<Mutex<Vec<u64>>> = OnceLock::new();
+    S.get_or_init(|| Mutex::new(Vec::new()))
+}
+pub fn set_tls_callbacks(cbs: &[u64]) {
+    *tls_callbacks_slot().lock().unwrap() = cbs.to_vec();
+}
+pub unsafe fn run_tls_callbacks(cpu: *mut GowCpu, reason: u64) {
+    let cbs = tls_callbacks_slot().lock().unwrap().clone();
+    let image_base = (*cpu).image_base;
+    for cb in cbs {
+        let rva = cb.wrapping_sub(image_base);
+        if rva < 0xffff_ffff {
+            crate::glog!("[gow.tls] thread callback rva=0x{rva:x} reason={reason}");
+            (*cpu).gpr.rcx = image_base;
+            (*cpu).gpr.rdx = reason;
+            (*cpu).gpr.r8 = 0;
+            gow_run(cpu, rva as u32);
+        }
+    }
+}
 fn tls_template() -> Option<(u64, u32)> {
     *tls_template_slot().lock().unwrap()
 }
@@ -379,6 +406,7 @@ pub unsafe fn host_boot_with_table(game_dir: &str, table: *const GowFuncEntry) -
     crate::glog!("[host] PE loaded={}", pe.is_some());
     if let Some(info) = &pe {
         refresh_tls_template(cpu.as_mut() as *mut GowCpu);
+        set_tls_callbacks(&info.tls_callbacks);
         for cb in &info.tls_callbacks {
             let rva = cb.wrapping_sub(image_base);
             if rva < 0xffff_ffff {
@@ -1083,8 +1111,51 @@ pub unsafe extern "C" fn gow_trampoline(cpu: *mut GowCpu, target_rva: u32) {
     }
 }
 
+/// Decode a bare `jmp reg` stub (FF E0..E7, optionally REX.W prefixed) —
+/// the CFG `__guard_dispatch_icall_fptr` stub is exactly `jmp *rax` at an
+/// RVA with no .pdata entry, so it is never lifted. Every indirect call
+/// routed through it (including the TLS-callback table walk that registers
+/// the per-thread allocator pool) died as a trampoline/MISSCALL miss.
+/// Returns the register index (x86 encoding order) to jump through.
+fn jmp_reg_stub(bytes: &[u8]) -> Option<usize> {
+    let b = match bytes {
+        [0xff, m, ..] => *m,
+        [0x48, 0xff, m, ..] => *m,
+        _ => return None,
+    };
+    if (0xe0..=0xe7).contains(&b) { Some((b - 0xe0) as usize) } else { None }
+}
+
+fn gpr_by_index(c: &GowCpu, i: usize) -> u64 {
+    match i {
+        0 => c.gpr.rax, 1 => c.gpr.rcx, 2 => c.gpr.rdx, 3 => c.gpr.rbx,
+        4 => c.gpr.rsp, 5 => c.gpr.rbp, 6 => c.gpr.rsi, _ => c.gpr.rdi,
+    }
+}
+
+/// If `target_va` is an unlifted in-image `jmp reg` stub, resolve through
+/// the register (bounded hops). Otherwise return the target unchanged.
+unsafe fn resolve_jmp_stub(cpu: *mut GowCpu, mut target_va: u64) -> u64 {
+    for _ in 0..4 {
+        let c = &*cpu;
+        if target_va < c.image_base || target_va >= c.image_base + c.image_size {
+            break;
+        }
+        let rva = (target_va - c.image_base) as u32;
+        if c.func_map.contains_key(&rva) { break; }
+        if !plausible_mem(target_va, 3) { break; }
+        let bytes = std::slice::from_raw_parts(target_va as *const u8, 3);
+        match jmp_reg_stub(bytes) {
+            Some(reg) => target_va = gpr_by_index(c, reg),
+            None => break,
+        }
+    }
+    target_va
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn gow_call_ptr(cpu: *mut GowCpu, target_va: u64) {
+    let target_va = resolve_jmp_stub(cpu, target_va);
     // `call [reg/mem]` is an INDIRECT CALL: unlike `jmp`, control must come back
     // to the instruction after the call with the callee's result in RAX. The
     // recompiler's model is nested C calls (D008): a direct call pushes the
@@ -1133,6 +1204,7 @@ pub unsafe extern "C" fn gow_call_ptr(cpu: *mut GowCpu, target_va: u64) {
 
 #[no_mangle]
 pub unsafe extern "C" fn gow_call_indirect(cpu: *mut GowCpu, target_va: u64) {
+    let target_va = resolve_jmp_stub(cpu, target_va);
     let _c = &mut *cpu;
     // Host thunk (COM method / host-provided function): run it directly.
     if crate::hostcall::is_thunk(target_va) {
@@ -2208,5 +2280,25 @@ mod memfault_tests {
         assert!(logged <= 8, "logged {logged} faults for one rva");
         // A different RVA still gets its first fault logged.
         assert!(super::memfault_seen(0xdead_0002, 0));
+    }
+}
+
+#[cfg(test)]
+mod jmp_stub_tests {
+    use super::jmp_reg_stub;
+
+    #[test]
+    fn guard_dispatch_jmp_rax_decodes() {
+        // The exact bytes at RVA 0xd3ac00 (__guard_dispatch_icall_fptr).
+        assert_eq!(jmp_reg_stub(&[0xff, 0xe0, 0xcc]), Some(0));
+        assert_eq!(jmp_reg_stub(&[0x48, 0xff, 0xe1]), Some(1));
+        assert_eq!(jmp_reg_stub(&[0xff, 0xe7, 0xcc]), Some(7));
+    }
+
+    #[test]
+    fn non_stub_bytes_rejected() {
+        assert_eq!(jmp_reg_stub(&[0xff, 0xd0, 0xcc]), None); // call rax
+        assert_eq!(jmp_reg_stub(&[0x48, 0x8b, 0x00]), None);
+        assert_eq!(jmp_reg_stub(&[0xff]), None);
     }
 }

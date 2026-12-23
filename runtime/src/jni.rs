@@ -499,6 +499,7 @@ fn run_game_library(path: CString, pdir: &str, gdir: &str, image_base: u64, imag
         unsafe {
             crate::dispatch::refresh_tls_template(cpu.as_mut() as *mut crate::dispatch::GowCpu);
         }
+        crate::dispatch::set_tls_callbacks(&info.tls_callbacks);
         for cb in &info.tls_callbacks {
             let rva = (*cb).wrapping_sub(image_base);
             if rva < 0xffff_ffff {

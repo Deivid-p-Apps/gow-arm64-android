@@ -516,8 +516,12 @@ impl ImportResolver {
                 // (exStyle, class, title, style, x, y, w, h, parent, menu, inst, param)
                 let wide = func.ends_with('W');
                 let title = read_cstr(a2, wide);
-                let w = arg(2) as i32;
-                let h = arg(3) as i32;
+                // Stack args x,y,w,h: arg(n) is the slot ADDRESS; deref it.
+                let stack_arg = |n: u64| -> u64 {
+                    if crate::dispatch::plausible_mem(arg(n), 8) { *(arg(n) as *const u64) } else { 0 }
+                };
+                let w = stack_arg(2) as i32;
+                let h = stack_arg(3) as i32;
                 let hwnd = crate::sdl2win::create_window(&title, w, h);
                 crate::glog!("[gow.window] CreateWindowEx title={title:?} size={w}x{h} -> hwnd=0x{hwnd:x}");
                 // 0 means SDL2 is unavailable (device/APK path): hand out an
@@ -1003,14 +1007,14 @@ impl ImportResolver {
                     crate::glog!("[gow.fiber] SwitchToFiber(0) rdi=0x{:x} rdx=0x{:x} r8=0x{:x} rva=0x{:x}",
                         c.gpr.rdi, c.gpr.rdx, c.gpr.r8, crate::crashlog::current_rva());
                 }
-                crate::fibers::switch(a0);
+                crate::fibers::switch(cpu, a0);
                 c.gpr.rax = 1;
                 true
             }
             ("kernel32.dll", "ConvertThreadToFiber") | ("kernel32.dll", "ConvertThreadToFiberEx") => {
                 // Give the calling thread its own fiber handle so other fibers can
                 // switch back to it.
-                let h = crate::fibers::convert_current();
+                let h = crate::fibers::convert_current(cpu);
                 crate::glog!("[gow.fiber] ConvertThreadToFiber -> handle=0x{h:x}");
                 c.gpr.rax = h;
                 true
@@ -1124,12 +1128,15 @@ impl ImportResolver {
                     Some(dll) => format!("C:\\Windows\\System32\\{dll}"),
                     None => self.files.translate("GoW.exe").to_string_lossy().into_owned(),
                 };
-                let width = if func.ends_with('W') { 2 } else { 1 };
-                let bytes = s.as_bytes();
-                let n = (a2 as usize / width).saturating_sub(1).min(bytes.len());
+                let wide = func.ends_with('W');
+                // nSize is in CHARACTERS (wchars for W), not bytes. The old
+                // code divided by the width AND wrote only the low byte of
+                // each wchar, leaving garbage in the high bytes — the game
+                // then derived an empty/garbled config path (fopen("")).
+                let n = module_filename_len(s.len(), a2 as usize);
+                let width = if wide { 2 } else { 1 };
                 if okp(a1, (n * width + width) as u64) {
-                    for i in 0..n { *(a1 as *mut u8).add(i * width) = bytes[i]; }
-                    *(a1 as *mut u8).add(n * width) = 0;
+                    write_module_filename(a1 as *mut u8, &s, n, wide);
                 }
                 c.gpr.rax = n as u64;
                 true
@@ -1151,6 +1158,21 @@ impl ImportResolver {
                 c.gpr.rax = 1; true
             }
             ("kernel32.dll", "SetErrorMode") | ("kernel32.dll", "SetThreadPriority") => { c.gpr.rax = 0; true }
+            ("kernel32.dll", "SetThreadExecutionState") => {
+                // Previous state; ES_CONTINUOUS set means the call succeeded.
+                // Returning 0 (unimplemented default) reads as failure.
+                c.gpr.rax = 0x8000_0000; true
+            }
+            ("wsock32.dll", "ord#115") | ("ws2_32.dll", "WSAStartup") => {
+                // WSAStartup(wVersionRequired, lpWSAData): success 0 and a
+                // minimal WSADATA (wVersion/wHighVersion = 2.2). The game
+                // only needs init to succeed; sockets stay unimplemented.
+                if okp(a1, 4) {
+                    *(a1 as *mut u16) = 0x0202;
+                    *((a1 as *mut u16).add(1)) = 0x0202;
+                }
+                c.gpr.rax = 0; true
+            }
             ("kernel32.dll", "GetVersion") => { c.gpr.rax = 0x0a00_0000; true }
             ("xinput1_4.dll", f) | ("xinput1_3.dll", f) | ("xinput9_1_0.dll", f) => {
                 let input = crate::input::global();
@@ -2321,3 +2343,55 @@ pub fn alloc_tid() -> u64 { TID_COUNTER.fetch_add(1, Ordering::Relaxed) }
 pub fn set_current_tid(t: u64) { MY_TID.with(|c| c.set(t)) }
 
 static TID_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+/// Characters GetModuleFileName{A,W} copies: whole string, truncated to
+/// nSize-1 so the NUL always fits. nSize counts characters, not bytes.
+fn module_filename_len(s_len: usize, n_size_chars: usize) -> usize {
+    s_len.min(n_size_chars.saturating_sub(1))
+}
+
+/// Write `n` chars of `s` plus NUL at `dst`; wide writes full u16 units
+/// (high byte zeroed), never just the low byte.
+unsafe fn write_module_filename(dst: *mut u8, s: &str, n: usize, wide: bool) {
+    let bytes = s.as_bytes();
+    if wide {
+        for i in 0..n {
+            *(dst as *mut u16).add(i) = bytes[i] as u16;
+        }
+        *(dst as *mut u16).add(n) = 0;
+    } else {
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, n);
+        *dst.add(n) = 0;
+    }
+}
+
+#[cfg(test)]
+mod module_filename_tests {
+    use super::{module_filename_len, write_module_filename};
+
+    #[test]
+    fn wide_writes_full_u16_and_nul() {
+        // Buffer pre-filled with garbage: high bytes must be zeroed, or the
+        // guest reads a garbled path (the fopen("") config bug).
+        let mut buf = [0xAAu8; 32];
+        let s = "C:\\god\\GoW.exe";
+        let n = module_filename_len(s.len(), 16);
+        assert_eq!(n, s.len());
+        unsafe { write_module_filename(buf.as_mut_ptr(), s, n, true) };
+        let units: Vec<u16> = buf[..(n + 1) * 2]
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        let expect: Vec<u16> = s.encode_utf16().chain([0]).collect();
+        assert_eq!(units, expect);
+    }
+
+    #[test]
+    fn n_size_counts_characters_not_bytes() {
+        // nSize=8 wchars holds 7 chars + NUL, not 3.
+        assert_eq!(module_filename_len(100, 8), 7);
+        assert_eq!(module_filename_len(5, 8), 5);
+        assert_eq!(module_filename_len(5, 0), 0);
+        assert_eq!(module_filename_len(5, 1), 0);
+    }
+}

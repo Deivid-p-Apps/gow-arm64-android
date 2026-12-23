@@ -328,3 +328,21 @@ Lift: 6.590.529 -> 6.624.572 instruções (+34.043 recuperadas em todo o
 binário). Reproduzido e verificado no host x86_64 (llvmpipe, backend
 nativo): boot passa do registro e para no próximo bloqueador, loop em
 `0x4af160-0x4af187` após o `_initterm`.
+
+## D045 — guard dispatch `jmp *rax` + TLS por thread/fiber + janela real
+O stub CFG `__guard_dispatch_icall_fptr` (RVA 0xd3ac00, `ff e0` = `jmp *rax`,
+sem entrada .pdata) nunca era liftado: toda chamada indireta roteada por ele
+morria como trampoline/MISSCALL — inclusive o walk da tabela do callback TLS
+que inicializa thread_local. `gow_call_ptr`/`gow_call_indirect` agora resolvem
+stub `jmp reg` não-liftado através do registrador (hops limitados, teste de
+decode). Callback TLS guest passa a rodar THREAD_ATTACH/DETACH em cada thread
+criada (antes só main). Fiber herda o array TLS da thread que o executa no
+SwitchToFiber (semântica Windows; antes cada fiber tinha TLS isolado e o
+índice do pool do alocador lia -1). GetModuleFileNameW escrevia só o byte
+baixo de cada wchar e dividia nSize por 2 (caminho de config garbled,
+fopen("")); CreateWindowEx lia endereço do slot de stack em vez do valor
+(size garbage) — janela SDL real 1920x1080 "God of War" criada, com retry sem
+SDL_WINDOW_VULKAN quando o Vulkan headless não tem VK_KHR_surface.
+SetThreadExecutionState e WSAStartup (WSOCK32 ord115) implementados.
+Resultado: boot chega à criação da janela; corrida restante do registro do
+pool per-thread ainda faz o shuffle girar em parte das runs.
