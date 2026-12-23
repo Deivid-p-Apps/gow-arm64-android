@@ -674,7 +674,9 @@ fn make_swapchain() -> u64 {
     });
     let resize_buffers = hostcall::register(|cpu| unsafe {
         let c = &mut *cpu;
-        let (w, h) = (arg(c, 1), arg(c, 2));
+        // ResizeBuffers(this, BufferCount, Width, Height, Format, Flags)
+        let (w, h) = (arg(c, 2), arg(c, 3));
+        crate::glog!("[gow.vk.native.d3d11] ResizeBuffers {w}x{h}");
         let _ = crate::vk_native::bridge::resize(w as u32, h as u32);
         c.gpr.rax = S_OK;
     });
@@ -839,9 +841,20 @@ fn make_d3d11_context() -> u64 {
     let ok = || hostcall::register(|cpu| unsafe { (*cpu).gpr.rax = S_OK; });
     let draw = hostcall::register(|cpu| unsafe { (*cpu).gpr.rax = S_OK; });
     let clear_rtv = hostcall::register(|cpu| unsafe {
-        // ClearRenderTargetView(this, pRTV, RGBA*): the native renderer clears
-        // the swapchain/target as part of its frame.
-        (*cpu).gpr.rax = S_OK;
+        // ClearRenderTargetView(this, pRTV, RGBA*): feed the real clear
+        // colour to the native renderer so Present shows the guest frame.
+        let c = &mut *cpu;
+        let rgba_ptr = arg(c, 2);
+        if rgba_ptr != 0 && crate::dispatch::plausible_mem(rgba_ptr, 16) {
+            let f = rgba_ptr as *const f32;
+            let rgba = [*f, *f.add(1), *f.add(2), *f.add(3)];
+            static LOGGED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            if LOGGED.fetch_add(1, Ordering::Relaxed) < 5 {
+                crate::glog!("[gow.vk.native.d3d11] ClearRenderTargetView rgba={rgba:?}");
+            }
+            crate::vk_native::bridge::set_clear_color(rgba);
+        }
+        c.gpr.rax = S_OK;
     });
     let om_set = hostcall::register(|cpu| unsafe { (*cpu).gpr.rax = S_OK; });
     let map = hostcall::register(|cpu| unsafe {

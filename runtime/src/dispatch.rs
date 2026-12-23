@@ -1021,13 +1021,17 @@ fn is_mapped(addr: u64, len: u64) -> bool {
     let untag = |a: u64| a & 0x00ff_ffff_ffff_ffff;
     let a = untag(addr);
     let b = untag(addr.wrapping_add(len.max(1)));
+    // A stale cache hit is dangerous: the region may have been unmapped
+    // since (thread exit frees its stack) and the store then segfaults
+    // the host (WideCharToMultiByte after Present). Refresh first when
+    // the cache is older than the refresh throttle.
+    refresh_maps();
     {
         let g = mapped_regions().lock().unwrap_or_else(|e| e.into_inner());
         if g.iter().any(|&(lo, hi)| a >= lo && b <= hi) {
             return true;
         }
     }
-    refresh_maps();
     let g = mapped_regions().lock().unwrap_or_else(|e| e.into_inner());
     let hit = g.iter().find(|&(lo, hi)| a >= *lo && b <= *hi).copied();
     if std::env::var_os("GOW_MEMTRACE").is_some() {

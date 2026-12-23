@@ -76,6 +76,7 @@ struct X11Lib {
     create_simple_window: XCreateSimpleWindow,
     store_name: XStoreName,
     map_window: XMapWindow,
+    raise_window: XMapWindow,
     flush: XFlush,
     sync: XSync,
     create_image: XCreateImage,
@@ -122,6 +123,7 @@ impl X11Lib {
                 create_simple_window: f!("XCreateSimpleWindow", XCreateSimpleWindow),
                 store_name: f!("XStoreName", XStoreName),
                 map_window: f!("XMapWindow", XMapWindow),
+                raise_window: f!("XRaiseWindow", XMapWindow),
                 flush: f!("XFlush", XFlush),
                 sync: f!("XSync", XSync),
                 create_image: f!("XCreateImage", XCreateImage),
@@ -262,6 +264,9 @@ impl X11Window {
                 self.width,
                 self.height,
             );
+            // The guest's SDL window maps after ours and covers it; raise
+            // the renderer window on every present so the frame is visible.
+            (self.lib.raise_window)(self.dpy, self.win);
             (self.lib.flush)(self.dpy);
         }
         true

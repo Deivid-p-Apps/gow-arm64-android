@@ -471,6 +471,9 @@ impl ImportResolver {
             ("kernel32.dll", "WideCharToMultiByte") => {
                 // (cp, flags, src, src_len, dst, dst_len, def, used)
                 let (src, src_len, dst, dst_len) = (a2, a3 as i64, a4, a5 as i64);
+                if std::env::var_os("GOW_WIDETRACE").is_some() {
+                    crate::glog!("[gow.wide] src=0x{src:x} src_len={src_len} dst=0x{dst:x} dst_len={dst_len} rsp=0x{:x}", c.gpr.rsp);
+                }
                 if !okp(src, 2) {
                     c.gpr.rax = 0;
                 } else {
