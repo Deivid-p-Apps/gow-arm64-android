@@ -1080,18 +1080,29 @@ fn emit(c: &mut String, insn: &Instruction, image_base: u64, iat: &std::collecti
             return Ok(false);
         }
         Xadd => {
-            let r = reg_at(insn, 0);
-            let w = gpr_width(r);
-            let a = reg_read(r);
+            // XADD dest,src: temp=dest; dest+=src; src=temp. Dest may be
+            // memory (lock xadd [mem],reg) — reading it as a register gave
+            // _a=0 and a bad reg write, corrupting atomic counters.
+            let w = op_width(insn, 1);
+            let a = operand_read(insn, 0, image_base).unwrap_or_else(|| "0".into());
             let b = operand_read(insn, 1, image_base).unwrap_or_else(|| "0".into());
-            writeln!(c, "  {{ uint64_t _a = {a}; uint64_t _b = {b}; {} gow_add64(cpu, _b, _a, {w}); {} }}",
-                reg_write(insn.op0_register(), "_b"), reg_write(insn.op1_register(), "_a"))?;
+            if insn.op0_kind() == OpKind::Memory {
+                writeln!(c, "  {{ uint64_t _a = {a}; uint64_t _b = {b}; uint64_t _r = gow_add64(cpu, _a, _b, {w}); gow_store(cpu, {}, _r, {}); {} }}",
+                    mem_expr(insn, image_base), w / 8,
+                    reg_write(insn.op1_register(), "_a"))?;
+            } else {
+                writeln!(c, "  {{ uint64_t _a = {a}; uint64_t _b = {b}; uint64_t _r = gow_add64(cpu, _a, _b, {w}); {} {} }}",
+                    reg_write(insn.op0_register(), "_r"), reg_write(insn.op1_register(), "_a"))?;
+            }
             return Ok(false);
         }
         Cmpxchg => {
-            let r = reg_at(insn, 0);
-            let w = gpr_width(r);
-            let a = reg_read(r);
+            // CMPXCHG dest,src: compare accumulator with dest (often memory:
+            // lock cmpxchg [mem],reg spinlocks). The old code read dest as a
+            // register, so _a was always 0, ZF only matched when the
+            // accumulator was 0, and the store was always 8 bytes.
+            let w = op_width(insn, 1);
+            let a = operand_read(insn, 0, image_base).unwrap_or_else(|| "0".into());
             let b = operand_read(insn, 1, image_base).unwrap_or_else(|| "0".into());
             writeln!(c, "  {{ uint64_t _a = {a}; uint64_t _b = {b}; uint64_t _acc = GOW_REG(cpu, rax) & 0x{:x}ull; gow_sub64(cpu, _acc, _a, {w}); if (GOW_FLAGS(cpu) & (1<<6)) {{ {} gow_store(cpu, {}, _b, {}); }} else {{ {} }} }}",
                 if w==64 { u64::MAX } else { (1u64<<w)-1 },

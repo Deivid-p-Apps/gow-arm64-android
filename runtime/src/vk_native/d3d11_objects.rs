@@ -71,6 +71,7 @@ pub fn choose_feature_level(requested: &[u32]) -> Option<u32> {
 /// that called `hostcall::register`/`build_vtable` would deadlock. The handlers
 /// therefore only *read* these pre-built vtables.
 struct GfxState {
+    resource_vt: u64,
     device_obj: u64,
     context_obj: u64,
     swapchain_obj: u64,
@@ -104,6 +105,7 @@ fn state() -> &'static Mutex<GfxState> {
         let factory_obj = make_com_object(make_dxgi_factory());
         let adapter_obj = make_com_object(make_dxgi_adapter());
         Mutex::new(GfxState {
+            resource_vt: make_resource_vtable(),
             device_obj,
             context_obj,
             swapchain_obj,
@@ -211,6 +213,16 @@ fn is_known_iid(d0: u64, d1: u64) -> bool {
         iid_of(0x6459_6719, 0x11c0, 0x4c00, [0xb5, 0xd8, 0x13, 0xad, 0xb8, 0xbc, 0x3a, 0x8f]);
     const IDXGI_DEVICE: (u64, u64) =
         iid_of(0x54ec_77b8, 0xef17, 0x4a70, [0xbf, 0x9f, 0x9b, 0x1a, 0x9c, 0x0e, 0x38, 0x05]);
+    // ID3D11Device1: the engine QIs it right after D3D11CreateDevice and
+    // builds its whole device wrapper around the result; rejecting it left
+    // that wrapper null and every later buffer init wrote through offset
+    // pointers (r14=0 base in f_589070).
+    const ID3D11_DEVICE1: (u64, u64) =
+        iid_of(0xa05c_8c37, 0xd2c6, 0x4732, [0xb3, 0xa0, 0x9c, 0xe0, 0xb0, 0xdc, 0x9a, 0xe6]);
+    const ID3D11_DEVICE_CTX1: (u64, u64) =
+        iid_of(0xbb2c_6faa, 0xb5fb, 0x4082, [0x8e, 0x6b, 0x38, 0x8b, 0x8c, 0xfa, 0x90, 0xe1]);
+    const IDXGI_SWAPCHAIN1: (u64, u64) =
+        iid_of(0x790a_45d7, 0x0d36, 0x4d7a, [0xaa, 0x04, 0x6a, 0x9d, 0x23, 0xb8, 0x88, 0x6a]);
     let passed = (d0, d1);
     // Accept the base factory/device/swapchain, the adapter chain and
     // IDXGIFactory6: graphics init (f_993210) QIs Factory6 to enumerate
@@ -228,6 +240,9 @@ fn is_known_iid(d0: u64, d1: u64) -> bool {
         || passed == IDXGI_ADAPTER3
         || passed == IDXGI_DEVICE
         || passed == IDXGI_FACTORY6
+        || passed == ID3D11_DEVICE1
+        || passed == ID3D11_DEVICE_CTX1
+        || passed == IDXGI_SWAPCHAIN1
 }
 
 /// Encode a GUID as the two little-endian qwords a COM caller passes in `riid`.
@@ -455,6 +470,63 @@ fn make_dxgi_adapter() -> u64 {
     )
 }
 
+/// Out-parameter argument index for ID3D11Device::Create* slots 3..=26
+/// (arg 0 is `this`). Returning E_NOTIMPL with a null out made the engine
+/// recurse through its buffer-init path until the stack overflowed
+/// (9a55a0/9a4b90/9a5840), so every Create* hands back a real object.
+pub fn create_out_arg(slot: usize) -> Option<usize> {
+    Some(match slot {
+        3..=10 => 3,       // Buffer/Tex1D/2D/3D/SRV/UAV/RTV/DSV
+        11 => 5,           // InputLayout
+        12 | 13 | 15..=18 => 4, // VS/GS/PS/HS/DS/CS
+        14 => 9,           // GS with stream output
+        19 => 1,           // ClassLinkage
+        20..=26 => 2,      // Blend/DS/Rasterizer/Sampler/Query/Predicate/Counter
+        _ => return None,
+    })
+}
+
+fn make_resource_vtable() -> u64 {
+    // Generic ID3D11Resource/View/State: QI/AddRef/Release, GetDevice (3),
+    // GetPrivateData/SetPrivateData/SetPrivateDataInterface (4/5/6),
+    // GetType (7, resource), Evict (8), GetDesc (9 on buffer/texture/views).
+    const VT_LEN: usize = 16;
+    let query = make_query_interface();
+    let addref = hostcall::register(|cpu| unsafe { (*cpu).gpr.rax = 1; });
+    let release = hostcall::register(|cpu| unsafe { (*cpu).gpr.rax = 0; });
+    let get_device = hostcall::register(|cpu| unsafe {
+        let c = &mut *cpu;
+        let out = arg(c, 1);
+        let dev = state().lock().unwrap().device_obj;
+        store_out(out, dev);
+    });
+    let get_desc = hostcall::register(|cpu| unsafe {
+        let c = &mut *cpu;
+        let out = arg(c, 1);
+        if out != 0 {
+            std::ptr::write_bytes(out as *mut u8, 0, 0x60);
+        }
+        c.gpr.rax = S_OK;
+    });
+    hostcall::build_vtable(
+        &[(0, query), (1, addref), (2, release), (3, get_device), (9, get_desc)],
+        VT_LEN,
+    )
+}
+
+fn make_create_handler(slot: usize) -> u64 {
+    hostcall::register(move |cpu| unsafe {
+        let c = &mut *cpu;
+        let out_idx = create_out_arg(slot).unwrap_or(3);
+        let out = arg(c, out_idx);
+        let vt = state().lock().unwrap().resource_vt;
+        let obj = make_com_object(vt);
+        store_out(out, obj);
+        crate::glog!("[gow.vk.native.d3d11] ID3D11Device::Create slot={slot} -> 0x{obj:x}");
+        c.gpr.rax = S_OK;
+    })
+}
+
 // ---------------------------------------------------------------------------
 // IDXGISwapChain
 // ---------------------------------------------------------------------------
@@ -496,8 +568,9 @@ fn make_swapchain() -> u64 {
     let get_buffer = hostcall::register(|cpu| unsafe {
         let c = &mut *cpu;
         let out = arg(c, 3);
-        store_out(out, 0);
-        c.gpr.rax = E_INVALIDARG;
+        let vt = state().lock().unwrap().resource_vt;
+        store_out(out, make_com_object(vt));
+        c.gpr.rax = S_OK;
     });
     let resize_buffers = hostcall::register(|cpu| unsafe {
         let c = &mut *cpu;
@@ -537,7 +610,7 @@ fn make_d3d11_device() -> u64 {
     // 33 CheckFeatureSupport,34 GetPrivateData,35 SetPrivateData,
     // 36 SetPrivateDataInterface,37 GetCreationFlags,38 OpenSharedResource1,
     // 39 OpenSharedResourceByName.
-    const VT_LEN: usize = 42;
+    const VT_LEN: usize = 64; // Device1..5 slots past 41 answer E_NOTIMPL
     let query = make_query_interface();
     let addref = hostcall::register(|cpu| unsafe { (*cpu).gpr.rax = 1; });
     let release = hostcall::register(|cpu| unsafe { (*cpu).gpr.rax = 0; });
@@ -583,8 +656,8 @@ fn make_d3d11_device() -> u64 {
         let ctx = state().lock().unwrap().context_obj;
         store_out(out, ctx);
     });
-    hostcall::build_vtable(
-        &[
+    let mut slots: Vec<(usize, u64)> = (3..=26).map(|s| (s, make_create_handler(s))).collect();
+    slots.extend_from_slice(&[
             (0, query),
             (1, addref),
             (2, release),
@@ -595,9 +668,9 @@ fn make_d3d11_device() -> u64 {
             (37, creation_flags),
             (38, device_removed_reason),
             (39, get_immediate_context),
-        ],
-        VT_LEN,
-    )
+            (42, get_immediate_context), // Device1::GetImmediateContext1
+    ]);
+    hostcall::build_vtable(&slots, VT_LEN)
 }
 
 // ---------------------------------------------------------------------------
@@ -622,7 +695,7 @@ fn make_d3d11_context() -> u64 {
     // 52 ClearUnorderedAccessViewFloat,53 ClearDepthStencilView,54 GenerateMips,
     // 55 SetResourceMinLOD,56 GetResourceMinLOD,57 ResolveSubresource,
     // 58 ExecuteCommandList, ...
-    const VT_LEN: usize = 60;
+    const VT_LEN: usize = 96; // Context1..4 slots past 58
     let query = make_query_interface();
     let addref = hostcall::register(|cpu| unsafe { (*cpu).gpr.rax = 1; });
     let release = hostcall::register(|cpu| unsafe { (*cpu).gpr.rax = 0; });
@@ -643,6 +716,23 @@ fn make_d3d11_context() -> u64 {
         (*cpu).gpr.rax = S_OK;
     });
     let om_set = hostcall::register(|cpu| unsafe { (*cpu).gpr.rax = S_OK; });
+    let map = hostcall::register(|cpu| unsafe {
+        // Map(this, resource, subresource, type, flags, D3D11_MAPPED_SUBRESOURCE*):
+        // hand back a zeroed 16 MiB scratch so uploads write somewhere real.
+        let c = &mut *cpu;
+        let out = arg(c, 5);
+        static SCRATCH: OnceLock<usize> = OnceLock::new();
+        let base = *SCRATCH.get_or_init(|| {
+            let v = vec![0u8; 16 << 20].into_boxed_slice();
+            Box::leak(v).as_ptr() as usize
+        });
+        if out != 0 {
+            *(out as *mut u64) = base as u64;
+            *((out as *mut u32).add(2)) = 4096;
+            *((out as *mut u32).add(3)) = 4096;
+        }
+        c.gpr.rax = S_OK;
+    });
     hostcall::build_vtable(
         &[
             (0, query),
@@ -663,6 +753,15 @@ fn make_d3d11_context() -> u64 {
             (44, ok()),      // RSSetViewports
             (45, ok()),      // RSSetScissorRects
             (50, clear_rtv), // ClearRenderTargetView
+            (7, ok()), (8, ok()), (10, ok()), (16, ok()),
+            (14, map),       // Map
+            (15, ok()),      // Unmap
+            (22, ok()), (23, ok()), (25, ok()), (26, ok()),
+            (27, ok()), (28, ok()), (34, ok()), (35, ok()), (36, ok()),
+            (37, ok()), (38, draw), (39, draw), (40, draw),
+            (41, draw), (42, draw), (43, ok()),
+            (46, ok()), (47, ok()), (48, ok()), (49, ok()),
+            (51, ok()), (52, ok()), (53, ok()), (54, ok()), (57, ok()),
         ],
         VT_LEN,
     )
@@ -816,6 +915,24 @@ mod tests {
         // for the factory and calls CheckFeatureSupport on it. Leaving slot
         // 6 unimplemented gave it a null parent to call through.
         assert_eq!(super::SLOT_ADAPTER_GET_PARENT, 6);
+    }
+
+    #[test]
+    fn create_out_arg_matches_d3d11_signatures() {
+        // CreateBuffer/Tex2D/SRV/UAV/RTV: out is arg 3 (this, desc/res, ...).
+        // E_NOTIMPL + null out here recursed the engine's buffer init
+        // (9a5840 CreateBuffer slot 3, CreateSRV slot 7, CreateUAV slot 8)
+        // until stack overflow.
+        for slot in 3..=10 { assert_eq!(super::create_out_arg(slot), Some(3)); }
+        assert_eq!(super::create_out_arg(11), Some(5)); // InputLayout
+        assert_eq!(super::create_out_arg(12), Some(4)); // VertexShader
+        assert_eq!(super::create_out_arg(20), Some(2)); // BlendState
+        assert_eq!(super::create_out_arg(27), None);    // DeferredContext
+        // ID3D11Device1 QI must succeed: rejecting it nulls the engine's
+        // device wrapper and buffer init writes through a 0 base.
+        let (d0, d1) = super::iid_of(0xa05c_8c37, 0xd2c6, 0x4732,
+            [0xb3, 0xa0, 0x9c, 0xe0, 0xb0, 0xdc, 0x9a, 0xe6]);
+        assert!(super::is_known_iid(d0, d1));
     }
 
     #[test]

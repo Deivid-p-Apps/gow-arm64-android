@@ -1142,7 +1142,14 @@ pub unsafe extern "C" fn gow_call_indirect(cpu: *mut GowCpu, target_va: u64) {
     let c = &mut *cpu;
     if target_va >= c.image_base && target_va < c.image_base + c.image_size {
         let rva = (target_va - c.image_base) as u32;
-        // If the target has no lifted function, it will be a dead end at runtime.
+        // Jump tables (`jmp rcx` into a case label inside the same function,
+        // e.g. f_9a5840's bind-flag switch) must run inline: queueing the
+        // target in next_rva and returning let the caller continue with
+        // callee-saved registers clobbered (r14=0) and the epilogue skipped.
+        if let Some(f) = c.func_map.get(&rva).copied() {
+            f(cpu);
+            return;
+        }
         c.next_rva = rva;
     } else if crate::hostcall::is_host_code(target_va) {
         // A real host function pointer the guest obtained from a loaded backend
