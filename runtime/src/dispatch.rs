@@ -1318,6 +1318,39 @@ pub unsafe extern "C" fn gow_trace_enter(cpu: *mut GowCpu, rva: u32) {
     let i = (c.call_trace_pos & 31) as usize;
     c.call_trace[i] = rva;
     c.call_trace_pos = c.call_trace_pos.wrapping_add(1);
+    // Allocator-pool diagnostic (env-gated): f_40bf10(pool,size,align) is
+    // returning low offsets (0x10, 0x3ff660) in the singleton factory,
+    // which corrupts every object built on it. Log pool identity/bounds
+    // and pool creation f_40bbe0(base,size,name,...) to find the bad pool.
+    if (rva == 0x40bf10 || rva == 0x40bbe0)
+        && std::env::var_os("GOW_POOLTRACE").is_some()
+    {
+        static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if n < 400 {
+            let (rcx, rdx, r8) = (c.gpr.rcx, c.gpr.rdx, c.gpr.r8);
+            let rd = |a: u64| -> u64 {
+                if plausible_mem(a, 8) { *(a as *const u64) } else { 0 }
+            };
+            if rva == 0x40bbe0 {
+                let name = if plausible_mem(r8, 1) {
+                    let mut s = String::new();
+                    let mut p = r8 as *const u8;
+                    while plausible_mem(p as u64, 1) && *p != 0 && s.len() < 48 {
+                        s.push(*p as char);
+                        p = p.add(1);
+                    }
+                    s
+                } else {
+                    String::new()
+                };
+                crate::glog!("[gow.pool] create base=0x{rcx:x} size=0x{rdx:x} name={name:?} rsp=0x{:x}", c.gpr.rsp);
+            } else {
+                let (lo, hi, flags) = (rd(rcx + 0x48), rd(rcx + 0x50), rd(rcx + 0x58));
+                crate::glog!("[gow.pool] alloc pool=0x{rcx:x} size=0x{rdx:x} align=0x{r8:x} bounds=[0x{lo:x},0x{hi:x}) flags=0x{flags:x} rsp=0x{:x}", c.gpr.rsp);
+            }
+        }
+    }
 }
 
 #[no_mangle]

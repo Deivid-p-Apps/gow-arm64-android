@@ -349,13 +349,21 @@ pub fn lift(pe: &PeImage, out_dir: &std::path::Path) -> Result<LiftOutput> {
                         let t = insn.near_branch64().wrapping_sub(pe.image_base);
                         if t < 0xffff_ffff {
                             let t = t as u32;
-                            // Only when the target is NOT inside a `.pdata` function:
-                            // such a target is already inlined into its `.pdata` body
-                            // via `goto L_`. A target outside any `.pdata` function
-                            // (a shared tail of leaf/discovered code) is the gap.
+                            // Only when the target is NOT inside the SAME `.pdata`
+                            // chunk as the branch: then it is already inlined via
+                            // `goto L_`. A target in a DIFFERENT chunk is not:
+                            // MSVC splits one logical function across chunks and
+                            // a `je` can land mid-chunk in the next one (Async
+                            // FileIO worker: `je 0x9c508f` from chunk 0x9c4ee0
+                            // into chunk 0x9c500b) — emitted as a trampoline
+                            // miss, the worker died and every file read failed,
+                            // ending in the game's 0xC0000409 fastfail. Seed the
+                            // target as an entry; it is an exact boundary.
+                            let ip = (insn.ip().wrapping_sub(pe.image_base)) as u32;
                             let idx = pd.partition_point(|&(s, _)| s <= t);
-                            let in_pdata = idx > 0 && t < pd[idx - 1].1;
-                            if !in_pdata && t >= tva && t < tend && entries.insert(t) { added += 1; }
+                            let same_chunk = idx > 0 && pd[idx - 1].0 <= ip && ip < pd[idx - 1].1
+                                && t < pd[idx - 1].1;
+                            if !same_chunk && t >= tva && t < tend && entries.insert(t) { added += 1; }
                         }
                     }
                     // Address-taken functions: `lea reg, [rip+disp]` materialises a

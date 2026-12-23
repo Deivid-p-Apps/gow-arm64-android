@@ -123,14 +123,54 @@ pub unsafe fn call(cpu: *mut GowCpu, func: &str) -> bool {
             0
         }
         "wcsncpy_s" | "wcscpy_s" | "wcsncat_s" | "wcscat_s" | "strncat_s" | "strcat_s" => 0,
-        "__stdio_common_vfprintf" | "__stdio_common_vsprintf" | "__stdio_common_vsnprintf"
-        | "__stdio_common_vswprintf" | "__stdio_common_vfscanf" | "__stdio_common_vsscanf"
-        | "__stdio_common_vsprintf_s" | "__stdio_common_vswprintf_s" => {
-            // Formatted output to a FILE/buffer: we don't implement the full
-            // printf engine. Return the number of chars "written" as 0 so the
-            // caller does not loop; the actual log path is unused at boot.
-            0
+        "__stdio_common_vsprintf" | "__stdio_common_vsprintf_s"
+        | "__stdio_common_vsnprintf" => {
+            // (options, buffer, size, format, locale, va_list). This MUST
+            // actually format: the engine builds its config path with
+            // sprintf("%s%c%s", dir, '\\', "exec\\configuration.pcpath") and
+            // the old return-0 stub left the buffer empty -> fopen("") ->
+            // Async FileIO read failure -> 0xC0000409 fastfail -> degraded
+            // init (alloc pool base ~0, shuffle loop). va_list is a guest
+            // pointer to an array of 8-byte argument slots.
+            let va = stack_qword(c.gpr.rsp, 0x30);
+            let text = format_guest(&cstr(a3), va);
+            let cap = a2 as usize;
+            if cap > 0 && plausible_mem(a1, 1) {
+                let bytes = text.as_bytes();
+                let k = bytes.len().min(cap - 1);
+                if plausible_mem(a1, k as u64 + 1) {
+                    std::ptr::copy_nonoverlapping(bytes.as_ptr(), a1 as *mut u8, k);
+                    *(a1 as *mut u8).add(k) = 0;
+                }
+            }
+            text.len() as u64
         }
+        "__stdio_common_vswprintf" | "__stdio_common_vswprintf_s" => {
+            // (options, buffer, size, format, locale, va_list), wide out.
+            let va = stack_qword(c.gpr.rsp, 0x30);
+            let text = format_guest(&wcstr(a3), va);
+            let cap = a2 as usize;
+            if cap > 0 && plausible_mem(a1, 2) {
+                for (i, ch) in text.chars().take(cap - 1).enumerate() {
+                    if plausible_mem(a1 + i as u64 * 2, 2) {
+                        *((a1 + i as u64 * 2) as *mut u16) = ch as u16;
+                    }
+                }
+                let k = text.chars().count().min(cap - 1);
+                if plausible_mem(a1 + k as u64 * 2, 2) {
+                    *((a1 + k as u64 * 2) as *mut u16) = 0;
+                }
+            }
+            text.chars().count() as u64
+        }
+        "__stdio_common_vfprintf" | "__stdio_common_vfprintf_s" => {
+            // (options, stream, format, locale, va_list): log path only.
+            let va = stack_qword(c.gpr.rsp, 0x28);
+            let text = format_guest(&cstr(a2), va);
+            crate::glog!("[gow.printf] {text}");
+            text.len() as u64
+        }
+        "__stdio_common_vfscanf" | "__stdio_common_vsscanf" => 0,
         "strncpy" => { unsafe_copy_cstr_n(a0, a1, a2 as usize); a0 }
         "strlen" => cstr(a0).len() as u64,
         "strchr" => {
@@ -545,4 +585,228 @@ fn next_rand() -> u64 {
     x ^= x << 13; x ^= x >> 7; x ^= x << 17;
     RAND_STATE.store(x, Ordering::Relaxed);
     x
+}
+
+fn stack_qword(rsp: u64, off: u64) -> u64 {
+    if plausible_mem(rsp + off, 8) {
+        unsafe { *((rsp + off) as *const u64) }
+    } else {
+        0
+    }
+}
+
+fn wcstr(ptr: u64) -> String {
+    if !plausible_mem(ptr, 2) {
+        return String::new();
+    }
+    let mut s = String::new();
+    let mut i = 0u64;
+    while plausible_mem(ptr + i * 2, 2) && i < 4096 {
+        let w = unsafe { *((ptr + i * 2) as *const u16) };
+        if w == 0 {
+            break;
+        }
+        s.push(char::from_u32(w as u32).unwrap_or('?'));
+        i += 1;
+    }
+    s
+}
+
+/// Minimal printf engine over a guest va_list (array of 8-byte slots; floats
+/// arrive promoted to double bits). Supports %s %ls %c %d %i %u %x %X %o %p
+/// %f %e %g %% with flags/width/precision and length modifiers — enough for
+/// path building and logging, which is what the boot path uses it for.
+fn format_guest(fmt: &str, va: u64) -> String {
+    let mut args: Vec<u64> = Vec::new();
+    if va != 0 {
+        for i in 0..32u64 {
+            if !plausible_mem(va + i * 8, 8) {
+                break;
+            }
+            args.push(unsafe { *((va + i * 8) as *const u64) });
+        }
+    }
+    format_with_args(fmt, &args, &|p| cstr(p), &|p| wcstr(p))
+}
+
+fn format_with_args(
+    fmt: &str,
+    args: &[u64],
+    read_str: &dyn Fn(u64) -> String,
+    read_wstr: &dyn Fn(u64) -> String,
+) -> String {
+    let b = fmt.as_bytes();
+    let mut out = String::new();
+    let mut ai = 0usize;
+    let mut next = |ai: &mut usize| -> u64 {
+        let v = args.get(*ai).copied().unwrap_or(0);
+        *ai += 1;
+        v
+    };
+    let mut i = 0usize;
+    while i < b.len() {
+        if b[i] != b'%' {
+            // Copy one UTF-8 char.
+            let s = &fmt[i..];
+            let ch = s.chars().next().unwrap_or('?');
+            out.push(ch);
+            i += ch.len_utf8();
+            continue;
+        }
+        i += 1;
+        if i >= b.len() {
+            break;
+        }
+        if b[i] == b'%' {
+            out.push('%');
+            i += 1;
+            continue;
+        }
+        // flags
+        let mut zero = false;
+        let mut left = false;
+        let mut plus = false;
+        while i < b.len() && matches!(b[i], b'-' | b'+' | b' ' | b'#' | b'0') {
+            match b[i] {
+                b'0' => zero = true,
+                b'-' => left = true,
+                b'+' => plus = true,
+                _ => {}
+            }
+            i += 1;
+        }
+        // width (literal or *)
+        let mut width = 0usize;
+        if i < b.len() && b[i] == b'*' {
+            width = next(&mut ai) as i32 as isize as usize;
+            i += 1;
+        } else {
+            while i < b.len() && b[i].is_ascii_digit() {
+                width = width * 10 + (b[i] - b'0') as usize;
+                i += 1;
+            }
+        }
+        // precision
+        let mut prec: Option<usize> = None;
+        if i < b.len() && b[i] == b'.' {
+            i += 1;
+            if i < b.len() && b[i] == b'*' {
+                prec = Some(next(&mut ai) as i32 as isize as usize);
+                i += 1;
+            } else {
+                let mut p = 0usize;
+                while i < b.len() && b[i].is_ascii_digit() {
+                    p = p * 10 + (b[i] - b'0') as usize;
+                    i += 1;
+                }
+                prec = Some(p);
+            }
+        }
+        // length modifiers
+        let mut wide = false;
+        let mut long = false;
+        while i < b.len() && matches!(b[i], b'h' | b'l' | b'z' | b'j' | b't' | b'L' | b'I') {
+            if b[i] == b'l' {
+                wide = true;
+                long = true;
+            }
+            if b[i] == b'z' || b[i] == b'j' {
+                long = true;
+            }
+            i += 1;
+            // I32/I64 suffix digits
+            while i < b.len() && b[i].is_ascii_digit() {
+                i += 1;
+            }
+        }
+        if i >= b.len() {
+            break;
+        }
+        let conv = b[i] as char;
+        i += 1;
+        let raw = next(&mut ai);
+        let piece: String = match conv {
+            's' => {
+                let s = if wide { read_wstr(raw) } else { read_str(raw) };
+                match prec {
+                    Some(p) => s.chars().take(p).collect(),
+                    None => s,
+                }
+            }
+            'c' => char::from_u32(raw as u32).unwrap_or('?').to_string(),
+            'd' | 'i' => {
+                let v = if long { raw as i64 } else { raw as i32 as i64 };
+                if plus && v >= 0 {
+                    format!("+{v}")
+                } else {
+                    format!("{v}")
+                }
+            }
+            'u' => format!("{}", if long { raw } else { raw as u32 as u64 }),
+            'x' => format!("{:x}", if long { raw } else { raw as u32 as u64 }),
+            'X' => format!("{:X}", if long { raw } else { raw as u32 as u64 }),
+            'o' => format!("{:o}", if long { raw } else { raw as u32 as u64 }),
+            'p' => format!("{raw:#x}"),
+            'f' | 'F' => format!("{:.*}", prec.unwrap_or(6), f64::from_bits(raw)),
+            'e' => format!("{:.*e}", prec.unwrap_or(6), f64::from_bits(raw)),
+            'E' => format!("{:.*E}", prec.unwrap_or(6), f64::from_bits(raw)),
+            'g' | 'G' => {
+                let v = f64::from_bits(raw);
+                let s = format!("{:.*}", prec.unwrap_or(6), v);
+                s.trim_end_matches('0').trim_end_matches('.').to_string()
+            }
+            _ => format!("%{conv}"),
+        };
+        // pad to width
+        if piece.len() < width {
+            let pad = width - piece.len();
+            if left {
+                out.push_str(&piece);
+                out.extend(std::iter::repeat(' ').take(pad));
+            } else if zero && matches!(conv, 'd' | 'i' | 'u' | 'x' | 'X' | 'o') {
+                let (sign, rest) = if piece.starts_with('-') || piece.starts_with('+') {
+                    piece.split_at(1)
+                } else {
+                    ("", piece.as_str())
+                };
+                out.push_str(sign);
+                out.extend(std::iter::repeat('0').take(pad));
+                out.push_str(rest);
+            } else {
+                out.extend(std::iter::repeat(' ').take(pad));
+                out.push_str(&piece);
+            }
+        } else {
+            out.push_str(&piece);
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod printf_tests {
+    use super::format_with_args;
+
+    fn fmt(f: &str, args: &[u64]) -> String {
+        format_with_args(f, args, &|p| format!("<str{p}>"), &|p| format!("<wstr{p}>"))
+    }
+
+    #[test]
+    fn path_building_percent_s_c_s() {
+        // The exact boot-path shape: sprintf("%s%c%s", dir, '\\', rel).
+        let out = format_with_args(
+            "%s%c%s",
+            &[1, b'\\' as u64, 2],
+            &|p| if p == 1 { "C:\\game".into() } else { "exec\\configuration.pcpath".into() },
+            &|_| String::new(),
+        );
+        assert_eq!(out, "C:\\game\\exec\\configuration.pcpath");
+    }
+
+    #[test]
+    fn numeric_conversions() {
+        assert_eq!(fmt("%d %u %x %04d %-5d|", &[(-3i64) as u64, 7, 0xab, 42, 9]), "-3 7 ab 0042 9    |");
+        assert_eq!(fmt("%.2f %s %%", &[1.5f64.to_bits(), 5]), "1.50 <str5> %");
+        assert_eq!(fmt("%lld %zu", &[u64::MAX, 123]), "-1 123");
+    }
 }

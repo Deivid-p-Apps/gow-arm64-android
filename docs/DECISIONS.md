@@ -346,3 +346,16 @@ SDL_WINDOW_VULKAN quando o Vulkan headless não tem VK_KHR_surface.
 SetThreadExecutionState e WSAStartup (WSOCK32 ord115) implementados.
 Resultado: boot chega à criação da janela; corrida restante do registro do
 pool per-thread ainda faz o shuffle girar em parte das runs.
+
+## D046 — jcc cross-chunk + printf real (config path)
+Discovery só semeava alvo de `jcc` fora de qualquer chunk .pdata; um `je`
+para o meio do chunk seguinte (worker Async FileIO `je 0x9c508f`) virava
+trampoline miss e matava o worker. Agora semeia todo alvo fora do chunk do
+branch. `__stdio_common_vsprintf` era stub retornando 0: o jogo monta o
+caminho de config com `sprintf("%s%c%s", dir, '\\', "exec\configuration.pcpath")`,
+o buffer ficava vazio, `fopen("")` falhava, a leitura do Async FileIO
+falhava e o jogo chamava TerminateProcess(0xC0000409) seguindo degradado
+(pool com base baixa, shuffle infinito). Implementado motor printf
+(%s/%ls/%c/%d/%u/%x/%f/flags/width/precision) sobre a va_list guest, com
+testes; fopen("") sumiu e o jogo passou a logar os adapters D3D.
+Diagnóstico GOW_POOLTRACE=1 loga criação/alloc dos pools do alocador.

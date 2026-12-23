@@ -1260,7 +1260,7 @@ impl ImportResolver {
                 let mode = read_cstr(a1, wide);
                 let (access, disp) = stdio_mode(&mode);
                 let h = if name.is_empty() { crate::fileio::INVALID_HANDLE } else { self.files.create(&name, access, disp) };
-                crate::glog!("[gow.stdio] fopen({name:?}, {mode:?}) -> {h:#x}");
+                crate::glog!("[gow.stdio] fopen({name:?}, {mode:?}) -> {h:#x} caller_rva=0x{:x} a0=0x{a0:x}", crate::crashlog::current_rva());
                 c.gpr.rax = if h == crate::fileio::INVALID_HANDLE { 0 } else { h };
                 true
             }
