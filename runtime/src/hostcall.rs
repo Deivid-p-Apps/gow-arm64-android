@@ -104,6 +104,14 @@ pub fn build_vtable(slots: &[(usize, u64)], len: usize) -> u64 {
 }
 
 
+/// Wrap a vtable in a COM object allocation `{vtable}` — what the guest
+/// receives as `this`. Returning the vtable itself makes the guest read
+/// a thunk pseudo-address (0xa000...) as the vtable and fault.
+pub fn make_com_object(vtable: u64) -> u64 {
+    let obj = Box::new([vtable]);
+    Box::into_raw(obj) as u64
+}
+
 #[cfg(test)]
 mod tests {
     #[test]

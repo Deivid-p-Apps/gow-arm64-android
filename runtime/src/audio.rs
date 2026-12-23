@@ -830,7 +830,7 @@ pub fn xaudio2_create_vtable(engine: &'static AudioEngine) -> u64 {
         (8, start_engine),
         (9, stop_engine),
     ], VT_LEN);
-    vt
+    hostcall::make_com_object(vt)
 }
 
 /// Build an `IXAudio2SourceVoice` object: returns its vtable pointer. The voice
@@ -862,12 +862,12 @@ fn make_source_voice_object(engine: &'static AudioEngine, voice: u64) -> u64 {
         engine.set_volume(voice, v);
         c.gpr.rax = 0;
     });
-    hostcall::build_vtable(&[
+    hostcall::make_com_object(hostcall::build_vtable(&[
         (12, set_vol),
         (19, start),
         (20, stop),
         (21, submit),
-    ], VT_LEN)
+    ], VT_LEN))
 }
 
 impl Default for AudioEngine {

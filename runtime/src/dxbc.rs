@@ -169,13 +169,34 @@ pub fn make_object(desc: ShaderDesc) -> u64 {
         }
     });
     let query = hostcall::register(|cpu| unsafe { (*cpu).gpr.rax = 0; });
+    let s4 = state.clone();
+    let get_desc = hostcall::register(move |cpu| unsafe {
+        let c = &mut *cpu;
+        // D3D11_SHADER_DESC: u32 Version; LPCSTR Creator; u32 Flags;
+        // u32 ConstantBuffers; u32 BoundResources; u32 InputParameters;
+        // u32 OutputParameters; u32 InstructionCount; ...
+        let out = c.gpr.rdx;
+        if out != 0 {
+            let d = s4.lock().unwrap();
+            std::ptr::write_bytes(out as *mut u8, 0, 56);
+            *(out as *mut u32) = d.version;
+            *((out as *mut u8).add(16) as *mut u32) = 0;
+            *((out as *mut u8).add(20) as *mut u32) = d.bound_resources.len() as u32;
+            *((out as *mut u8).add(24) as *mut u32) = d.input_parameters.len() as u32;
+            *((out as *mut u8).add(28) as *mut u32) = d.output_parameters.len() as u32;
+        }
+        c.gpr.rax = 0;
+    });
 
-    hostcall::build_vtable(&[
+    hostcall::make_com_object(hostcall::build_vtable(&[
         (0, query),
+        (1, query),
+        (2, query),
+        (3, get_desc),
         (7, get_input),
         (8, get_output),
         (6, get_bind),
-    ], VT_LEN)
+    ], VT_LEN))
 }
 
 unsafe fn write_sig_desc(out: u64, p: &ParamDesc) {
