@@ -272,9 +272,30 @@ impl ImportResolver {
                 let size = a4 as usize;
                 static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
                 if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 40 {
-                    crate::glog!("[gow.win32] GetPrivateProfileStringA [{section}] {key} default={default:?}");
+                    crate::glog!("[gow.win32] GetPrivateProfileStringA [{section}] {key} default={default:?} file={:?}", read_cstr(a5, false));
                 }
-                let bytes = default.as_bytes();
+                // Real INI lookup when the file exists (guest settings.ini):
+                // [section] key=value, case-insensitive, like Windows.
+                let ini_path = self.files.translate(&read_cstr(a5, false));
+                let value = std::fs::read_to_string(&ini_path).ok()
+                    .and_then(|text| {
+                        let mut in_section = section.is_empty();
+                        for line in text.lines() {
+                            let line = line.trim();
+                            if line.starts_with('[') && line.ends_with(']') {
+                                in_section = line[1..line.len()-1].eq_ignore_ascii_case(&section);
+                            } else if in_section {
+                                if let Some((k, v)) = line.split_once('=') {
+                                    if k.trim().eq_ignore_ascii_case(&key) {
+                                        return Some(v.trim().to_string());
+                                    }
+                                }
+                            }
+                        }
+                        None
+                    })
+                    .unwrap_or_else(|| default.clone());
+                let bytes = value.as_bytes();
                 let n = bytes.len().min(size.saturating_sub(1));
                 if okp(a3, (n + 1) as u64) {
                     std::ptr::copy_nonoverlapping(bytes.as_ptr(), a3 as *mut u8, n);

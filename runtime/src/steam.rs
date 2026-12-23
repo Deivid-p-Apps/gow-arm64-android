@@ -190,6 +190,24 @@ pub unsafe fn sce_call(cpu: *mut crate::dispatch::GowCpu, dll: &str, func: &str)
         f if f.contains("getBitsPerElement@DataFormat") => {
             (bytes_per_pixel(a0 as u32) * 8) as u64
         }
+        // DataFormat::getChannel(this=df by value, index) -> TextureChannel
+        // field x/y/z/w at bits 12/15/18/21 (see build@DataFormat above).
+        // The generic 0 stub answered channel 0 for every component 4818x.
+        f if f.contains("getChannel@DataFormat") => {
+            let shift = 12 + 3 * (a1 as u32).min(3);
+            (((a0 as u32) >> shift) & 7) as u64
+        }
+        // GpuAddress::computeTextureSurfaceOffsetAndSize(offset*, size*,
+        // tex*, mip, slice) -> i32. Out-params were never written (5219x):
+        // guest read stack garbage as texture offset/size.
+        f if f.contains("computeTextureSurfaceOffsetAndSize") => {
+            let (ty, w, h, depth, mips, slices, df, _tile) = decode(a2);
+            let mip = (a3 as u32).min(mips.saturating_sub(1));
+            let (offset, size) = mip_offset_size(ty, w, h, depth, slices, df, mip);
+            if plausible_mem(a0, 8) { *(a0 as *mut u64) = offset; }
+            if plausible_mem(a1, 8) { *(a1 as *mut u64) = size; }
+            0
+        }
         // GpuAddress out-params: must be written, they were stack garbage.
         f if f.contains("getFlagsForSurfaceType") => { wr32(a1, 0); 0 }
         f if f.contains("getMicroTileModeForSurfaceType") => { wr32(a1, 0); 0 }
@@ -217,6 +235,18 @@ fn bytes_per_pixel(df: u32) -> u32 {
         36 => 1,
         _ => 4,
     }
+}
+
+/// Offset of mip `mip` within the linear layout and that mip's size
+/// (all slices/faces), consistent with texture_size_align's summation.
+fn mip_offset_size(ty: u32, w: u32, h: u32, depth: u32, slices: u32, df: u32, mip: u32) -> (u64, u64) {
+    let level = |i: u32| -> u64 {
+        let (size, _) = texture_size_align(ty, (w >> i).max(1), (h >> i).max(1),
+            (depth >> i).max(1), 1, slices, df);
+        size as u64
+    };
+    let offset: u64 = (0..mip).map(level).sum();
+    (offset, level(mip))
 }
 
 /// Linear texture size/align: sum mips, multiply slices (cubemap = 6
@@ -264,6 +294,15 @@ mod tests {
         assert_eq!(texture_size_align(9, 4, 1, 1, 1, 1, 0x00fa_c00a), (256, 256));
         // 1920x1080 R8 (surface 1), 10 slices.
         assert_eq!(texture_size_align(13, 1920, 1080, 1, 1, 10, 1), (20_736_000, 256));
+    }
+
+    #[test]
+    fn mip_offset_size_matches_total() {
+        // 64x64 RGBA8, 3 mips: levels 16384 + 4096 + 1024 (256-aligned).
+        let (off, size) = mip_offset_size(9, 64, 64, 1, 1, 0x00fa_c00a, 1);
+        assert_eq!((off, size), (16384, 4096));
+        let (off0, size0) = mip_offset_size(9, 64, 64, 1, 1, 0x00fa_c00a, 0);
+        assert_eq!((off0, size0), (0, 16384));
     }
 
     #[test]
