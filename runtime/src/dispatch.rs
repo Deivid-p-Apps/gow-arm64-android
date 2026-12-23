@@ -1437,6 +1437,15 @@ pub unsafe extern "C" fn gow_trace_enter(cpu: *mut GowCpu, rva: u32) {
             c.gpr.rcx, rdstr(c.gpr.rcx), c.gpr.rdx, rdstr(c.gpr.rdx),
             c.gpr.r8, rdstr(c.gpr.r8), c.gpr.r9, rdstr(c.gpr.r9));
     }
+    if (rva == 0x9ec6c0 || rva == 0x9ec420) && std::env::var_os("GOW_LUATRACE").is_some() {
+        // luaH_resize/rehash: "table overflow" in WAD_R_Perm VM. Log args
+        // and the table header qwords to see which size went giant.
+        let rd = |a: u64| -> u64 { if plausible_mem(a, 8) { *(a as *const u64) } else { 0 } };
+        let t = c.gpr.rdx; // luaH_resize(L, t, nasize, nhsize) guess; log all
+        crate::glog!("[gow.lua] f_{rva:x} rcx=0x{:x} rdx=0x{:x} r8=0x{:x} r9=0x{:x} [rdx]=[{:x} {:x} {:x} {:x} {:x} {:x}] trace={}",
+            c.gpr.rcx, c.gpr.rdx, c.gpr.r8, c.gpr.r9,
+            rd(t), rd(t+8), rd(t+16), rd(t+24), rd(t+32), rd(t+40), format_trace(c));
+    }
     if rva == 0x3eb970 && std::env::var_os("GOW_COOKIETRACE").is_some() {
         // __security_check_cookie(rcx): log only failures with caller RA.
         let cookie = if plausible_mem(0x14105a208, 8) { *(0x14105a208 as *const u64) } else { 0 };
@@ -1654,13 +1663,39 @@ pub unsafe extern "C" fn gow_bsr(cpu: *mut GowCpu, v: u64) -> u64 {
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn gow_stos(cpu: *mut GowCpu, size: u32) {
+pub unsafe extern "C" fn gow_stos(cpu: *mut GowCpu, size: u32, rep: u32) {
+    // rep: 0=single, 1=REP/REPE, 2=REPNE. Ignoring REP zeroed only
+    // nums[0] of Lua rehash -> garbage sizes -> "table overflow".
     let c = &mut *cpu;
     let dir = c.flags & DF != 0;
     let step = (size as u64) * if dir { u64::MAX } else { 1 };
     let src = if size == 1 { c.gpr.rax & 0xff } else if size == 2 { c.gpr.rax & 0xffff } else if size == 4 { c.gpr.rax & 0xffff_ffff } else { c.gpr.rax };
-    gow_store(cpu, c.gpr.rdi, src, size);
-    c.gpr.rdi = c.gpr.rdi.wrapping_add(step);
+    if rep == 0 {
+        gow_store(cpu, c.gpr.rdi, src, size);
+        c.gpr.rdi = c.gpr.rdi.wrapping_add(step);
+        return;
+    }
+    let n = c.gpr.rcx;
+    if !dir && n > 0 && plausible_mem(c.gpr.rdi, n.saturating_mul(size as u64)) {
+        // Bulk fill (memset pattern).
+        let total = (n * size as u64) as usize;
+        let dst = std::slice::from_raw_parts_mut(c.gpr.rdi as *mut u8, total);
+        if size == 1 {
+            dst.fill(src as u8);
+        } else {
+            for chunk in dst.chunks_exact_mut(size as usize) {
+                chunk.copy_from_slice(&src.to_le_bytes()[..size as usize]);
+            }
+        }
+        c.gpr.rdi = c.gpr.rdi.wrapping_add(n * size as u64);
+        c.gpr.rcx = 0;
+        return;
+    }
+    while c.gpr.rcx != 0 {
+        gow_store(cpu, c.gpr.rdi, src, size);
+        c.gpr.rdi = c.gpr.rdi.wrapping_add(step);
+        c.gpr.rcx -= 1;
+    }
 }
 
 #[no_mangle]
@@ -2291,45 +2326,89 @@ pub unsafe extern "C" fn gow_stmxcsr(cpu: *mut GowCpu, addr: u64) {
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn gow_movs(cpu: *mut GowCpu, size: u32) {
+pub unsafe extern "C" fn gow_movs(cpu: *mut GowCpu, size: u32, rep: u32) {
     let c = &mut *cpu;
     let dir = c.flags & DF != 0;
     let step = (size as u64) * if dir { u64::MAX } else { 1 };
-    let v = gow_load(cpu, c.gpr.rsi, size);
-    gow_store(cpu, c.gpr.rdi, v, size);
-    c.gpr.rsi = c.gpr.rsi.wrapping_add(step);
-    c.gpr.rdi = c.gpr.rdi.wrapping_add(step);
+    if rep == 0 {
+        let v = gow_load(cpu, c.gpr.rsi, size);
+        gow_store(cpu, c.gpr.rdi, v, size);
+        c.gpr.rsi = c.gpr.rsi.wrapping_add(step);
+        c.gpr.rdi = c.gpr.rdi.wrapping_add(step);
+        return;
+    }
+    let n = c.gpr.rcx;
+    if !dir && n > 0 {
+        let total = n.saturating_mul(size as u64);
+        if plausible_mem(c.gpr.rsi, total) && plausible_mem(c.gpr.rdi, total) {
+            std::ptr::copy(c.gpr.rsi as *const u8, c.gpr.rdi as *mut u8, total as usize);
+            c.gpr.rsi = c.gpr.rsi.wrapping_add(total);
+            c.gpr.rdi = c.gpr.rdi.wrapping_add(total);
+            c.gpr.rcx = 0;
+            return;
+        }
+    }
+    while c.gpr.rcx != 0 {
+        let v = gow_load(cpu, c.gpr.rsi, size);
+        gow_store(cpu, c.gpr.rdi, v, size);
+        c.gpr.rsi = c.gpr.rsi.wrapping_add(step);
+        c.gpr.rdi = c.gpr.rdi.wrapping_add(step);
+        c.gpr.rcx -= 1;
+    }
 }
 #[no_mangle]
-pub unsafe extern "C" fn gow_lods(cpu: *mut GowCpu, size: u32) {
+pub unsafe extern "C" fn gow_lods(cpu: *mut GowCpu, size: u32, rep: u32) {
     let c = &mut *cpu;
     let dir = c.flags & DF != 0;
     let step = (size as u64) * if dir { u64::MAX } else { 1 };
-    let v = gow_load(cpu, c.gpr.rsi, size);
     let mask = if size == 8 { u64::MAX } else { (1u64 << (size*8)) - 1 };
-    c.gpr.rax = (c.gpr.rax & !mask) | (v & mask);
-    c.gpr.rsi = c.gpr.rsi.wrapping_add(step);
+    if rep == 0 {
+        let v = gow_load(cpu, c.gpr.rsi, size);
+        c.gpr.rax = (c.gpr.rax & !mask) | (v & mask);
+        c.gpr.rsi = c.gpr.rsi.wrapping_add(step);
+        return;
+    }
+    while c.gpr.rcx != 0 {
+        let v = gow_load(cpu, c.gpr.rsi, size);
+        c.gpr.rax = (c.gpr.rax & !mask) | (v & mask);
+        c.gpr.rsi = c.gpr.rsi.wrapping_add(step);
+        c.gpr.rcx -= 1;
+    }
 }
 #[no_mangle]
-pub unsafe extern "C" fn gow_scas(cpu: *mut GowCpu, size: u32) {
+pub unsafe extern "C" fn gow_scas(cpu: *mut GowCpu, size: u32, rep: u32) {
     let c = &mut *cpu;
     let dir = c.flags & DF != 0;
     let step = (size as u64) * if dir { u64::MAX } else { 1 };
-    let v = gow_load(cpu, c.gpr.rdi, size);
-    let a = if size == 8 { c.gpr.rax } else { c.gpr.rax & ((1u64 << (size*8)) - 1) };
-    gow_sub64(cpu, a, v, size * 8);
-    c.gpr.rdi = c.gpr.rdi.wrapping_add(step);
+    loop {
+        if rep != 0 && c.gpr.rcx == 0 { break; }
+        let v = gow_load(cpu, c.gpr.rdi, size);
+        let a = if size == 8 { c.gpr.rax } else { c.gpr.rax & ((1u64 << (size*8)) - 1) };
+        gow_sub64(cpu, a, v, size * 8);
+        c.gpr.rdi = c.gpr.rdi.wrapping_add(step);
+        if rep == 0 { break; }
+        c.gpr.rcx -= 1;
+        let zf = c.flags & ZF != 0;
+        if (rep == 1 && !zf) || (rep == 2 && zf) { break; }
+    }
 }
 #[no_mangle]
-pub unsafe extern "C" fn gow_cmps(cpu: *mut GowCpu, size: u32) {
+pub unsafe extern "C" fn gow_cmps(cpu: *mut GowCpu, size: u32, rep: u32) {
     let c = &mut *cpu;
     let dir = c.flags & DF != 0;
     let step = (size as u64) * if dir { u64::MAX } else { 1 };
-    let a = gow_load(cpu, c.gpr.rsi, size);
-    let b = gow_load(cpu, c.gpr.rdi, size);
-    gow_sub64(cpu, a, b, size * 8);
-    c.gpr.rsi = c.gpr.rsi.wrapping_add(step);
-    c.gpr.rdi = c.gpr.rdi.wrapping_add(step);
+    loop {
+        if rep != 0 && c.gpr.rcx == 0 { break; }
+        let a = gow_load(cpu, c.gpr.rsi, size);
+        let b = gow_load(cpu, c.gpr.rdi, size);
+        gow_sub64(cpu, a, b, size * 8);
+        c.gpr.rsi = c.gpr.rsi.wrapping_add(step);
+        c.gpr.rdi = c.gpr.rdi.wrapping_add(step);
+        if rep == 0 { break; }
+        c.gpr.rcx -= 1;
+        let zf = c.flags & ZF != 0;
+        if (rep == 1 && !zf) || (rep == 2 && zf) { break; }
+    }
 }
 
 /// The CPU the background sampler thread reads (set once, never cleared).

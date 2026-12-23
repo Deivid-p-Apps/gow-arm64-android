@@ -1202,10 +1202,13 @@ fn emit(c: &mut String, insn: &Instruction, image_base: u64, iat: &std::collecti
         Cmc => { writeln!(c, "  GOW_FLAGS(cpu) ^= 1;")?; return Ok(false); }
         Cld => { writeln!(c, "  GOW_FLAGS(cpu) &= ~(1ull<<10);")?; return Ok(false); }
         Std => { writeln!(c, "  GOW_FLAGS(cpu) |= (1ull<<10);")?; return Ok(false); }
-        Nop | Int3 | Endbr64 | Pause | Cli | Sti | Cmpsb | Cmpsw | Cmpsd | Cmpsq | Stosb | Stosw | Stosd | Stosq => {
+        Nop | Int3 | Endbr64 | Pause | Cli | Sti | Stosb | Stosw | Stosd | Stosq => {
             if matches!(m, Stosb | Stosw | Stosd | Stosq) {
                 let sz = match m { Stosb => 1, Stosw => 2, Stosd => 4, _ => 8 };
-                writeln!(c, "  gow_stos(cpu, {sz});")?;
+                // REP prefix was ignored: rep stosd zeroed 1 element, Lua
+                // rehash nums[31] stayed stack garbage -> table overflow.
+                let rep = if insn.has_repne_prefix() { 2 } else if insn.has_rep_prefix() || insn.has_repe_prefix() { 1 } else { 0 };
+                writeln!(c, "  gow_stos(cpu, {sz}, {rep});")?;
             }
             return Ok(false);
         }
@@ -1213,22 +1216,26 @@ fn emit(c: &mut String, insn: &Instruction, image_base: u64, iat: &std::collecti
             let sz = match m { Movsb => 1, Movsw => 2, Movsd => 4, _ => 8 };
             // movsd is ambiguous with the SSE scalar load (handled in emit_sse
             // before this match); reaching here means the string form.
-            writeln!(c, "  gow_movs(cpu, {sz});")?;
+            let rep = if insn.has_repne_prefix() { 2 } else if insn.has_rep_prefix() || insn.has_repe_prefix() { 1 } else { 0 };
+            writeln!(c, "  gow_movs(cpu, {sz}, {rep});")?;
             return Ok(false);
         }
         Lodsb | Lodsw | Lodsd | Lodsq => {
             let sz = match m { Lodsb => 1, Lodsw => 2, Lodsd => 4, _ => 8 };
-            writeln!(c, "  gow_lods(cpu, {sz});")?;
+            let rep = if insn.has_repne_prefix() { 2 } else if insn.has_rep_prefix() || insn.has_repe_prefix() { 1 } else { 0 };
+            writeln!(c, "  gow_lods(cpu, {sz}, {rep});")?;
             return Ok(false);
         }
         Scasb | Scasw | Scasd | Scasq => {
             let sz = match m { Scasb => 1, Scasw => 2, Scasd => 4, _ => 8 };
-            writeln!(c, "  gow_scas(cpu, {sz});")?;
+            let rep = if insn.has_repne_prefix() { 2 } else if insn.has_rep_prefix() || insn.has_repe_prefix() { 1 } else { 0 };
+            writeln!(c, "  gow_scas(cpu, {sz}, {rep});")?;
             return Ok(false);
         }
         Cmpsq | Cmpsd | Cmpsw | Cmpsb => {
             let sz = match m { Cmpsb => 1, Cmpsw => 2, Cmpsd => 4, _ => 8 };
-            writeln!(c, "  gow_cmps(cpu, {sz});")?;
+            let rep = if insn.has_repne_prefix() { 2 } else if insn.has_rep_prefix() || insn.has_repe_prefix() { 1 } else { 0 };
+            writeln!(c, "  gow_cmps(cpu, {sz}, {rep});")?;
             return Ok(false);
         }
         Enter => {
