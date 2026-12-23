@@ -182,11 +182,16 @@ pub fn draw_triangle_strip_vertices(verts: Vec<[f32; 5]>) -> bool {
     let Some(b) = guard.as_mut() else {
         return false;
     };
+    // Accumulate every draw of the frame; replacing kept only the last
+    // draw before Present (usually a fullscreen/UI quad that filtered out).
+    let all = b.frame.vertices.get_or_insert_with(Vec::new);
+    all.extend_from_slice(&verts);
+    if all.len() > 65536 { all.truncate(65536); }
+    let snapshot = all.clone();
     if let Some(t) = b.target.as_mut() {
-        t.set_vertices(&b.device, &verts);
+        t.set_vertices(&b.device, &snapshot);
         t.record(&b.device, b.frame.clear);
     }
-    b.frame.vertices = Some(verts);
     true
 }
 
@@ -198,6 +203,10 @@ pub fn present() -> bool {
     let Some(b) = guard.as_mut() else {
         return false;
     };
+    let had_verts = b.frame.vertices.take().map(|v| v.len()).unwrap_or(0);
+    if had_verts > 0 {
+        crate::glog!("[gow.vk.native] present with {had_verts} guest verts");
+    }
     match &mut b.presenter {
         Presenter::Swapchain(sc) => sc.present_clear(&b.device, [1.0, 0.0, 0.0, 1.0]).is_some(),
         Presenter::X11(displays) => {
@@ -210,7 +219,12 @@ pub fn present() -> bool {
             if !t.read_into(&b.device, &mut b.pixels) {
                 return false;
             }
-            displays.present(&b.pixels) > 0
+            let ok = displays.present(&b.pixels) > 0;
+            if let Some(t) = b.target.as_mut() {
+                t.set_vertices(&b.device, &[]);
+                t.record(&b.device, b.frame.clear);
+            }
+            ok
         }
     }
 }

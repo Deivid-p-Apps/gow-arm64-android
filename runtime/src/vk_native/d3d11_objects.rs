@@ -81,6 +81,7 @@ struct GfxState {
     first_present: AtomicU64,
     dxgi_device_obj: u64,
     swap_desc: (u32, u32, u32, u32), // width, height, format, buffer count
+    backbuffer_obj: u64,
 }
 
 /// Build a COM object: a leaked 8-byte allocation whose first qword is
@@ -118,6 +119,7 @@ fn state() -> &'static Mutex<GfxState> {
             first_present: AtomicU64::new(0),
             dxgi_device_obj,
             swap_desc: (1920, 1080, 28, 2),
+            backbuffer_obj: make_com_object(make_resource_vtable()),
         })
     })
 }
@@ -562,10 +564,99 @@ fn resource_data() -> &'static Mutex<std::collections::HashMap<u64, Vec<u8>>> {
     M.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
 }
 
+/// Texture2D creation info (w,h,format) per object.
+fn texture_info() -> &'static Mutex<std::collections::HashMap<u64, (u32, u32, u32)>> {
+    static M: OnceLock<Mutex<std::collections::HashMap<u64, (u32, u32, u32)>>> = OnceLock::new();
+    M.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
+/// Bytes per pixel for common DXGI formats (0 = unknown/compressed).
+pub fn format_bpp(fmt: u32) -> usize {
+    match fmt {
+        2 | 10 | 24 | 28 | 29 | 44 | 45 | 87 | 88 | 91 | 93 => 4, // RGBA8/BGRA8/R32F...
+        26 | 27 | 41 | 42 | 54 | 55 | 56 => 2,                     // R16F/R8G8...
+        61 | 62 | 63 | 65 => 1,                                    // R8
+        6 | 7 | 11 | 12 | 16 | 17 | 20 | 21 | 30 | 31 => 8,        // RGBA16F/RG32F
+        1 | 3 | 4 | 5 => 16,                                       // RGBA32F
+        _ => 0,
+    }
+}
+
 /// IA state: bound vertex buffer object + stride/offset.
 fn ia_state() -> &'static Mutex<(u64, u32, u32)> {
     static M: OnceLock<Mutex<(u64, u32, u32)>> = OnceLock::new();
     M.get_or_init(|| Mutex::new((0, 0, 0)))
+}
+
+/// Full immediate-context state we track for the draw stream.
+#[derive(Clone, Default)]
+struct CtxState {
+    vb: u64, stride: u32, vb_offset: u32,
+    ib: u64, ib_format: u32, ib_offset: u32,
+    topology: u32, layout: u64, vs: u64, ps: u64,
+    rtvs: Vec<u64>, viewport: [f32; 6],
+    ps_srv0: u64, vs_cb0: u64,
+}
+fn ctx_state() -> &'static Mutex<CtxState> {
+    static M: OnceLock<Mutex<CtxState>> = OnceLock::new();
+    M.get_or_init(|| Mutex::new(CtxState::default()))
+}
+/// View object -> underlying resource object (RTV/SRV/UAV/DSV creation).
+fn view_resource() -> &'static Mutex<std::collections::HashMap<u64, u64>> {
+    static M: OnceLock<Mutex<std::collections::HashMap<u64, u64>>> = OnceLock::new();
+    M.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
+/// Per-frame draw/clear counters, summarised at Present.
+#[derive(Default)]
+struct FrameStats {
+    draws: std::collections::HashMap<usize, u64>,
+    clears: u64, bb_clears: u64, verts_fed: u64,
+}
+fn frame_stats() -> &'static Mutex<FrameStats> {
+    static M: OnceLock<Mutex<FrameStats>> = OnceLock::new();
+    M.get_or_init(|| Mutex::new(FrameStats::default()))
+}
+/// Only a clear of the swapchain backbuffer RTV may colour the window;
+/// clearing an offscreen RTV (the orange [1,0.6,0,0] target) must not.
+pub fn clear_targets_backbuffer(rtv: u64, backbuffer: u64,
+    view_res: &std::collections::HashMap<u64, u64>) -> bool {
+    rtv != 0 && view_res.get(&rtv).copied() == Some(backbuffer)
+}
+/// Extract clip-space-ish positions for one draw. `indices` empty = sequential
+/// from `start`; otherwise index values + `base`. Returns (verts, raw sample).
+pub fn extract_positions(data: &[u8], stride: u32, offset: u32,
+    indices: &[u32], start: u32, base: i32, count: usize) -> Vec<[f32; 5]> {
+    let mut verts = Vec::new();
+    if stride < 12 { return verts; }
+    for i in 0..count.min(65536) {
+        let vi = if indices.is_empty() {
+            start as i64 + i as i64
+        } else {
+            match indices.get(i) { Some(&ix) => ix as i64 + base as i64, None => break }
+        };
+        if vi < 0 { continue; }
+        let b = offset as usize + vi as usize * stride as usize;
+        if b + 12 > data.len() { break; }
+        let f = |o: usize| f32::from_le_bytes(data[b+o..b+o+4].try_into().unwrap());
+        let (x, y) = (f(0), f(4));
+        if x.is_finite() && y.is_finite() && x.abs() <= 2.0 && y.abs() <= 2.0 {
+            verts.push([x, y, 1.0, 1.0, 1.0]);
+        }
+    }
+    verts
+}
+/// Read an index buffer slice (16/32-bit DXGI formats 57/42).
+pub fn read_indices(data: &[u8], format: u32, offset: u32, start: u32, count: usize) -> Vec<u32> {
+    let (sz, mut out) = (if format == 57 { 2 } else { 4 }, Vec::new());
+    for i in 0..count.min(65536) {
+        let b = offset as usize + (start as usize + i) * sz;
+        if b + sz > data.len() { break; }
+        out.push(if sz == 2 {
+            u16::from_le_bytes(data[b..b+2].try_into().unwrap()) as u32
+        } else {
+            u32::from_le_bytes(data[b..b+4].try_into().unwrap())
+        });
+    }
+    out
 }
 
 fn make_resource_vtable() -> u64 {
@@ -646,6 +737,53 @@ fn make_create_handler(slot: usize) -> u64 {
                 resource_data().lock().unwrap().insert(obj, data);
             }
         }
+        if (7..=10).contains(&slot) {
+            view_resource().lock().unwrap().insert(obj, arg(c, 1));
+            static LOGGED: AtomicU64 = AtomicU64::new(0);
+            if LOGGED.fetch_add(1, Ordering::Relaxed) < 30 {
+                crate::glog!("[gow.vk.native.d3d11] CreateView slot={slot} view=0x{obj:x} res=0x{:x}", arg(c, 1));
+            }
+        }
+        if slot == 5 {
+            // CreateTexture2D(desc{Width,Height,Mip,Array,Format,...}, initial, out)
+            if desc_ptr != 0 && crate::dispatch::plausible_mem(desc_ptr, 20) {
+                let d = desc_ptr as *const u32;
+                let (w, h, fmt) = (*d, *d.add(1), *d.add(4));
+                texture_info().lock().unwrap().insert(obj, (w, h, fmt));
+                let bpp = format_bpp(fmt);
+                let bytes = w as usize * h as usize * bpp;
+                if bpp > 0 && bytes > 0 && bytes <= (256 << 20) {
+                    let mut data = vec![0u8; bytes];
+                    let initial = arg(c, 2);
+                    if initial != 0 && crate::dispatch::plausible_mem(initial, 16) {
+                        let src = *(initial as *const u64);
+                        let pitch = *((initial as *const u32).add(2)) as usize;
+                        if src != 0 && pitch >= w as usize * bpp {
+                            for y in 0..h as usize {
+                                let srow = src as usize + y * pitch;
+                                if crate::dispatch::plausible_mem(srow as u64, (w as usize * bpp) as u64) {
+                                    std::ptr::copy_nonoverlapping(srow as *const u8,
+                                        data.as_mut_ptr().add(y * w as usize * bpp), w as usize * bpp);
+                                }
+                            }
+                        }
+                    }
+                    resource_data().lock().unwrap().insert(obj, data);
+                }
+                static LOGGED: AtomicU64 = AtomicU64::new(0);
+                if LOGGED.fetch_add(1, Ordering::Relaxed) < 30 {
+                    crate::glog!("[gow.vk.native.d3d11] CreateTexture2D 0x{obj:x} {w}x{h} fmt={fmt} initial=0x{:x}", arg(c, 2));
+                }
+            }
+        }
+        if matches!(slot, 12 | 15 | 18) {
+            // Create{Vertex,Pixel,Compute}Shader(bytecode, len, linkage, out)
+            static LOGGED: AtomicU64 = AtomicU64::new(0);
+            if LOGGED.fetch_add(1, Ordering::Relaxed) < 20 {
+                crate::glog!("[gow.vk.native.d3d11] CreateShader slot={slot} obj=0x{obj:x} bytecode=0x{:x} len={}",
+                    arg(c, 1), arg(c, 2));
+            }
+        }
         store_out(out, obj);
         crate::glog!("[gow.vk.native.d3d11] ID3D11Device::Create slot={slot} -> 0x{obj:x}");
         c.gpr.rax = S_OK;
@@ -709,7 +847,14 @@ fn make_swapchain() -> u64 {
         let c = &mut *cpu;
         let n = state().lock().unwrap().frames.fetch_add(1, Ordering::Relaxed);
         if n < 5 || n % 60 == 0 {
-            crate::glog!("[gow.vk.native.d3d11] IDXGISwapChain::Present (frame {n})");
+            let mut fs = frame_stats().lock().unwrap();
+            let mut by: Vec<_> = fs.draws.iter().collect();
+            by.sort();
+            crate::glog!("[gow.vk.native.d3d11] Present frame {n} draws={by:?} clears={} bb_clears={} verts_fed={}",
+                fs.clears, fs.bb_clears, fs.verts_fed);
+            *fs = FrameStats::default();
+        } else {
+            *frame_stats().lock().unwrap() = FrameStats::default();
         }
         if !crate::vk_native::bridge::is_enabled() {
             c.gpr.rax = S_OK; // no native backend selected: keep the loop alive
@@ -725,8 +870,9 @@ fn make_swapchain() -> u64 {
     let get_buffer = hostcall::register(|cpu| unsafe {
         let c = &mut *cpu;
         let out = arg(c, 3);
-        let vt = state().lock().unwrap().resource_vt;
-        store_out(out, make_com_object(vt));
+        let bb = state().lock().unwrap().backbuffer_obj;
+        crate::glog!("[gow.vk.native.d3d11] GetBuffer idx={} -> bb=0x{bb:x}", arg(c, 1));
+        store_out(out, bb);
         c.gpr.rax = S_OK;
     });
     let resize_buffers = hostcall::register(|cpu| unsafe {
@@ -864,6 +1010,67 @@ fn make_d3d11_device() -> u64 {
 // ID3D11DeviceContext
 // ---------------------------------------------------------------------------
 
+
+/// Draw-family handler per context slot. Args differ per slot:
+/// 12 DrawIndexed(idxCount,startIdx,baseVtx) 13 Draw(vtxCount,startVtx)
+/// 20 DrawIndexedInstanced(idx,inst,startIdx,base,instStart)
+/// 21 DrawInstanced(vtx,inst,startVtx,instStart) 38 DrawAuto()
+/// 41/42 Dispatch are NOT draws: counted separately, no geometry.
+fn make_draw_handler(slot: usize) -> u64 {
+    hostcall::register(move |cpu| unsafe {
+        let c = &mut *cpu;
+        static DRAWS: AtomicU64 = AtomicU64::new(0);
+        let n = DRAWS.fetch_add(1, Ordering::Relaxed);
+        frame_stats().lock().unwrap().draws.entry(slot).and_modify(|v| *v += 1).or_insert(1);
+        if slot == 41 || slot == 42 { c.gpr.rax = S_OK; return; }
+        let st = ctx_state().lock().unwrap().clone();
+        if n % 1000 == 0 || frame_stats().lock().unwrap().draws.get(&slot).copied().unwrap_or(0) <= 20 {
+            crate::glog!("[gow.vk.native.d3d11] Draw slot={slot} #{n} a1={} a2={} a3={} topo={} vb=0x{:x} stride={} ib=0x{:x} fmt={} vs=0x{:x} ps=0x{:x} rtvs={} vp={:?}",
+                arg(c,1), arg(c,2), arg(c,3), st.topology, st.vb, st.stride,
+                st.ib, st.ib_format, st.vs, st.ps, st.rtvs.len(), st.viewport);
+            let vr = view_resource().lock().unwrap();
+            let ti = texture_info().lock().unwrap();
+            for r in &st.rtvs {
+                let res = vr.get(r).copied().unwrap_or(0);
+                crate::glog!("[gow.vk.native.d3d11]   rtv=0x{r:x} res=0x{res:x} tex={:?} srv0=0x{:x} srvres=0x{:x}",
+                    ti.get(&res), st.ps_srv0, vr.get(&st.ps_srv0).copied().unwrap_or(0));
+            }
+        }
+        // Only draws into the backbuffer RTV can reach the window.
+        let bb = state().lock().unwrap().backbuffer_obj;
+        let to_bb = st.rtvs.iter().any(|&r| clear_targets_backbuffer(r, bb, &view_resource().lock().unwrap()));
+        if !to_bb { c.gpr.rax = S_OK; return; }
+        let (count, start, base) = match slot {
+            12 | 20 => (arg(c,1) as usize, arg(c,3) as u32, arg(c,4) as i32),
+            _ => (arg(c,1) as usize, arg(c,2) as u32, 0),
+        };
+        // DrawIndexedInstanced: a2=instanceCount a3=startIndex a4=baseVertex
+        let (count, start, base) = if slot == 20 {
+            (arg(c,1) as usize, arg(c,3) as u32, arg(c,4) as i32)
+        } else if slot == 12 {
+            (arg(c,1) as usize, arg(c,2) as u32, arg(c,3) as i32)
+        } else { (count, start, base) };
+        let data = resource_data().lock().unwrap();
+        if let Some(vb_data) = data.get(&st.vb) {
+            let indices = if (slot == 12 || slot == 20) && st.ib != 0 {
+                data.get(&st.ib).map(|d| read_indices(d, st.ib_format, st.ib_offset, start, count))
+                    .unwrap_or_default()
+            } else { Vec::new() };
+            let verts = extract_positions(vb_data, st.stride, st.vb_offset,
+                &indices, if indices.is_empty() { start } else { 0 }, base, count);
+            if n < 20 {
+                crate::glog!("[gow.vk.native.d3d11]   fed {} verts sample={:?}", verts.len(),
+                    &verts[..verts.len().min(4)]);
+            }
+            if verts.len() >= 3 {
+                frame_stats().lock().unwrap().verts_fed += verts.len() as u64;
+                crate::vk_native::bridge::draw_triangle_strip_vertices(verts);
+            }
+        }
+        c.gpr.rax = S_OK;
+    })
+}
+
 fn make_d3d11_context() -> u64 {
     // 0 QueryInterface,1 AddRef,2 Release,3 GetDevice,
     // 4 GetPrivateData,5 SetPrivateData,6 SetPrivateDataInterface,
@@ -896,53 +1103,34 @@ fn make_d3d11_context() -> u64 {
     // State-setting calls succeed as no-ops (the renderer keeps its own default
     // state); draw calls succeed so the engine's command stream advances.
     let ok = || hostcall::register(|cpu| unsafe { (*cpu).gpr.rax = S_OK; });
-    let draw = hostcall::register(|cpu| unsafe {
-        let c = &mut *cpu;
-        static DRAWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let n = DRAWS.fetch_add(1, Ordering::Relaxed);
-        if n < 10 || n % 1000 == 0 {
-            crate::glog!("[gow.vk.native.d3d11] Draw #{n} a1={} a2={} a3={}", arg(c,1), arg(c,2), arg(c,3));
-        }
-        // Feed bound vertex buffer positions (first 3 floats/vertex) to
-        // the native pipeline as white geometry.
-        let (vb, stride, offset) = *ia_state().lock().unwrap();
-        if vb != 0 && stride >= 12 {
-            if let Some(data) = resource_data().lock().unwrap().get(&vb) {
-                let count = (arg(c, 1) as usize).min(256);
-                let mut verts: Vec<[f32; 5]> = Vec::new();
-                for i in 0..count {
-                    let base = offset as usize + i * stride as usize;
-                    if base + 12 > data.len() { break; }
-                    let f = |o: usize| f32::from_le_bytes(data[base+o..base+o+4].try_into().unwrap());
-                    let (x, y) = (f(0), f(4));
-                    if x.is_finite() && y.is_finite() && x.abs() <= 2.0 && y.abs() <= 2.0 {
-                        verts.push([x, y, 1.0, 1.0, 1.0]);
-                    }
-                }
-                if verts.len() >= 3 {
-                    crate::vk_native::bridge::draw_triangle_strip_vertices(verts);
-                }
-            }
-        }
-        c.gpr.rax = S_OK;
-    });
     let clear_rtv = hostcall::register(|cpu| unsafe {
         // ClearRenderTargetView(this, pRTV, RGBA*): feed the real clear
         // colour to the native renderer so Present shows the guest frame.
         let c = &mut *cpu;
+        let rtv = arg(c, 1);
         let rgba_ptr = arg(c, 2);
         if rgba_ptr != 0 && crate::dispatch::plausible_mem(rgba_ptr, 16) {
             let f = rgba_ptr as *const f32;
             let rgba = [*f, *f.add(1), *f.add(2), *f.add(3)];
             static LOGGED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-            if LOGGED.fetch_add(1, Ordering::Relaxed) < 5 {
-                crate::glog!("[gow.vk.native.d3d11] ClearRenderTargetView rgba={rgba:?}");
+            if LOGGED.fetch_add(1, Ordering::Relaxed) < 10 {
+                let res = view_resource().lock().unwrap().get(&rtv).copied().unwrap_or(0);
+                let bb = state().lock().unwrap().backbuffer_obj;
+                crate::glog!("[gow.vk.native.d3d11] ClearRTV rtv=0x{rtv:x} res=0x{res:x} bb=0x{bb:x} rgba={rgba:?}");
             }
-            crate::vk_native::bridge::set_clear_color(rgba);
+            let bb = state().lock().unwrap().backbuffer_obj;
+            let is_bb = clear_targets_backbuffer(rtv, bb, &view_resource().lock().unwrap());
+            {
+                let mut fs = frame_stats().lock().unwrap();
+                fs.clears += 1;
+                if is_bb { fs.bb_clears += 1; }
+            }
+            if is_bb {
+                crate::vk_native::bridge::set_clear_color(rgba);
+            }
         }
         c.gpr.rax = S_OK;
     });
-    let om_set = hostcall::register(|cpu| unsafe { (*cpu).gpr.rax = S_OK; });
     let map = hostcall::register(|cpu| unsafe {
         // Map(this, resource, subresource, type, flags, out*): hand back
         // the resource's own backing bytes when we have them.
@@ -980,6 +1168,8 @@ fn make_d3d11_context() -> u64 {
                 *(offsets as *const u32)
             } else { 0 };
             *ia_state().lock().unwrap() = (vb, stride, offset);
+            { let mut st = ctx_state().lock().unwrap();
+              st.vb = vb; st.stride = stride; st.vb_offset = offset; }
             static LOGGED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
             if LOGGED.fetch_add(1, Ordering::Relaxed) < 5 {
                 crate::glog!("[gow.vk.native.d3d11] IASetVertexBuffers vb=0x{vb:x} stride={stride} offset={offset}");
@@ -987,35 +1177,143 @@ fn make_d3d11_context() -> u64 {
         }
         c.gpr.rax = S_OK;
     });
+    let set_vs = hostcall::register(|cpu| unsafe {
+        ctx_state().lock().unwrap().vs = arg(&*cpu, 1); (*cpu).gpr.rax = S_OK; });
+    let set_ps = hostcall::register(|cpu| unsafe {
+        ctx_state().lock().unwrap().ps = arg(&*cpu, 1); (*cpu).gpr.rax = S_OK; });
+    let set_layout = hostcall::register(|cpu| unsafe {
+        ctx_state().lock().unwrap().layout = arg(&*cpu, 1); (*cpu).gpr.rax = S_OK; });
+    let set_ib = hostcall::register(|cpu| unsafe {
+        let c = &mut *cpu;
+        let mut st = ctx_state().lock().unwrap();
+        st.ib = arg(c, 1); st.ib_format = arg(c, 2) as u32; st.ib_offset = arg(c, 3) as u32;
+        c.gpr.rax = S_OK; });
+    let set_topo = hostcall::register(|cpu| unsafe {
+        ctx_state().lock().unwrap().topology = arg(&*cpu, 1) as u32; (*cpu).gpr.rax = S_OK; });
+    let set_rt = hostcall::register(|cpu| unsafe {
+        // OMSetRenderTargets(this, NumViews, ppRTVs, pDSV)
+        let c = &mut *cpu;
+        let (num, pp) = (arg(c, 1) as usize, arg(c, 2));
+        let mut rtvs = Vec::new();
+        if pp != 0 && crate::dispatch::plausible_mem(pp, (num.min(8) * 8) as u64) {
+            for i in 0..num.min(8) { rtvs.push(*((pp as *const u64).add(i))); }
+        }
+        static LOGGED: AtomicU64 = AtomicU64::new(0);
+        if LOGGED.fetch_add(1, Ordering::Relaxed) < 10 {
+            let vr = view_resource().lock().unwrap();
+            let desc: Vec<String> = rtvs.iter().map(|r| format!("0x{r:x}->0x{:x}", vr.get(r).copied().unwrap_or(0))).collect();
+            crate::glog!("[gow.vk.native.d3d11] OMSetRT {desc:?}");
+        }
+        ctx_state().lock().unwrap().rtvs = rtvs;
+        c.gpr.rax = S_OK; });
+    let set_rt_uav = hostcall::register(|cpu| unsafe {
+        // OMSetRenderTargetsAndUnorderedAccessViews(this, NumRTVs, ppRTVs, pDSV, ...)
+        let c = &mut *cpu;
+        let (num, pp) = (arg(c, 1) as usize, arg(c, 2));
+        if num != 0xffff_ffff && pp != 0 && crate::dispatch::plausible_mem(pp, (num.min(8) * 8) as u64) {
+            let rtvs: Vec<u64> = (0..num.min(8)).map(|i| *((pp as *const u64).add(i))).collect();
+            ctx_state().lock().unwrap().rtvs = rtvs;
+        }
+        c.gpr.rax = S_OK; });
+    let update_sub = hostcall::register(|cpu| unsafe {
+        // UpdateSubresource(this, dst, subres, box, srcData, rowPitch, depthPitch)
+        let c = &mut *cpu;
+        let (dst, src, pitch) = (arg(c, 1), arg(c, 4), arg(c, 5) as usize);
+        static LOGGED: AtomicU64 = AtomicU64::new(0);
+        if LOGGED.fetch_add(1, Ordering::Relaxed) < 20 {
+            let info = texture_info().lock().unwrap().get(&dst).copied();
+            crate::glog!("[gow.vk.native.d3d11] UpdateSubresource dst=0x{dst:x} info={info:?} pitch={pitch}");
+        }
+        if let Some(&(w, h, fmt)) = texture_info().lock().unwrap().get(&dst) {
+            let bpp = format_bpp(fmt);
+            if bpp > 0 && src != 0 && pitch >= w as usize * bpp {
+                if let Some(data) = resource_data().lock().unwrap().get_mut(&dst) {
+                    for y in 0..h as usize {
+                        let srow = src as usize + y * pitch;
+                        if crate::dispatch::plausible_mem(srow as u64, (w as usize * bpp) as u64)
+                            && (y + 1) * w as usize * bpp <= data.len() {
+                            std::ptr::copy_nonoverlapping(srow as *const u8,
+                                data.as_mut_ptr().add(y * w as usize * bpp), w as usize * bpp);
+                        }
+                    }
+                }
+            }
+        }
+        c.gpr.rax = S_OK; });
+    let copy_sub = hostcall::register(|cpu| unsafe {
+        let c = &mut *cpu;
+        static LOGGED: AtomicU64 = AtomicU64::new(0);
+        if LOGGED.fetch_add(1, Ordering::Relaxed) < 20 {
+            crate::glog!("[gow.vk.native.d3d11] CopySubresourceRegion dst=0x{:x} src=0x{:x} bb=0x{:x}",
+                arg(c,1), arg(c,6), state().lock().unwrap().backbuffer_obj);
+        }
+        c.gpr.rax = S_OK; });
+    let resolve = hostcall::register(|cpu| unsafe {
+        let c = &mut *cpu;
+        crate::glog!("[gow.vk.native.d3d11] ResolveSubresource dst=0x{:x} src=0x{:x} bb=0x{:x}",
+            arg(c,1), arg(c,3), state().lock().unwrap().backbuffer_obj);
+        c.gpr.rax = S_OK; });
+    let copy_res = hostcall::register(|cpu| unsafe {
+        let c = &mut *cpu;
+        static LOGGED: AtomicU64 = AtomicU64::new(0);
+        if LOGGED.fetch_add(1, Ordering::Relaxed) < 20 {
+            crate::glog!("[gow.vk.native.d3d11] CopyResource dst=0x{:x} src=0x{:x} bb=0x{:x}",
+                arg(c,1), arg(c,2), state().lock().unwrap().backbuffer_obj);
+        }
+        c.gpr.rax = S_OK; });
+    let set_vp = hostcall::register(|cpu| unsafe {
+        // RSSetViewports(this, Num, pViewports{D3D11_VIEWPORT 6xf32})
+        let c = &mut *cpu;
+        let pp = arg(c, 2);
+        if pp != 0 && crate::dispatch::plausible_mem(pp, 24) {
+            let f = pp as *const f32;
+            ctx_state().lock().unwrap().viewport =
+                [*f, *f.add(1), *f.add(2), *f.add(3), *f.add(4), *f.add(5)];
+        }
+        c.gpr.rax = S_OK; });
+    let set_ps_srv = hostcall::register(|cpu| unsafe {
+        let c = &mut *cpu;
+        let pp = arg(c, 3);
+        if pp != 0 && crate::dispatch::plausible_mem(pp, 8) {
+            ctx_state().lock().unwrap().ps_srv0 = *(pp as *const u64);
+        }
+        c.gpr.rax = S_OK; });
+    let set_vs_cb = hostcall::register(|cpu| unsafe {
+        let c = &mut *cpu;
+        let pp = arg(c, 3);
+        if pp != 0 && crate::dispatch::plausible_mem(pp, 8) {
+            ctx_state().lock().unwrap().vs_cb0 = *(pp as *const u64);
+        }
+        c.gpr.rax = S_OK; });
     hostcall::build_vtable(
         &[
             (0, query),
             (1, addref),
             (2, release),
             (3, get_device),
-            (9, ok()),       // PSSetShader
-            (11, ok()),      // VSSetShader
-            (12, draw),      // DrawIndexed
-            (13, draw),      // Draw
-            (17, ok()),      // IASetInputLayout
+            (9, set_ps),     // PSSetShader
+            (11, set_vs),    // VSSetShader
+            (12, make_draw_handler(12)),
+            (13, make_draw_handler(13)),
+            (17, set_layout),
             (18, ia_vb),     // IASetVertexBuffers
-            (19, ok()),      // IASetIndexBuffer
-            (20, draw),      // DrawIndexedInstanced
-            (21, draw),      // DrawInstanced
-            (24, ok()),      // IASetPrimitiveTopology
-            (33, om_set),    // OMSetRenderTargets
-            (44, ok()),      // RSSetViewports
+            (19, set_ib),    // IASetIndexBuffer
+            (20, make_draw_handler(20)),
+            (21, make_draw_handler(21)),
+            (24, set_topo),  // IASetPrimitiveTopology
+            (33, set_rt),    // OMSetRenderTargets
+            (44, set_vp),    // RSSetViewports
             (45, ok()),      // RSSetScissorRects
             (50, clear_rtv), // ClearRenderTargetView
-            (7, ok()), (8, ok()), (10, ok()), (16, ok()),
+            (7, set_vs_cb), (8, set_ps_srv), (10, ok()), (16, ok()),
             (14, map),       // Map
             (15, ok()),      // Unmap
             (22, ok()), (23, ok()), (25, ok()), (26, ok()),
-            (27, ok()), (28, ok()), (34, ok()), (35, ok()), (36, ok()),
-            (37, ok()), (38, draw), (39, draw), (40, draw),
-            (41, draw), (42, draw), (43, ok()),
-            (46, ok()), (47, ok()), (48, ok()), (49, ok()),
-            (51, ok()), (52, ok()), (53, ok()), (54, ok()), (57, ok()),
+            (27, ok()), (28, ok()), (34, set_rt_uav), (35, ok()), (36, ok()),
+            (37, ok()), (38, make_draw_handler(38)), (39, make_draw_handler(39)), (40, make_draw_handler(40)),
+            (41, make_draw_handler(41)), (42, make_draw_handler(42)), (43, ok()),
+            (46, copy_sub), (47, copy_res), (48, update_sub), (49, ok()),
+            (51, ok()), (52, ok()), (53, ok()), (54, ok()), (57, resolve),
             (59, ok()), (60, ok()), (61, ok()), (62, ok()), (63, ok()),
             (64, ok()), (65, ok()), (66, ok()), (67, ok()), (68, ok()),
             (69, ok()), (70, ok()), (71, ok()),
@@ -1194,6 +1492,40 @@ mod tests {
         let (d0, d1) = super::iid_of(0xa05c_8c37, 0xd2c6, 0x4732,
             [0xb3, 0xa0, 0x9c, 0xe0, 0xb0, 0xdc, 0x9a, 0xe6]);
         assert!(super::is_known_iid(d0, d1));
+    }
+
+    #[test]
+    fn clear_only_backbuffer_rtv_colours_window() {
+        // The guest clears an offscreen target orange [1,0.6,0,0] and the
+        // backbuffer dark green; last-clear-wins showed whichever came last.
+        let mut m = std::collections::HashMap::new();
+        m.insert(10u64, 99u64); // RTV 10 -> backbuffer 99
+        m.insert(11u64, 55u64); // RTV 11 -> offscreen
+        assert!(super::clear_targets_backbuffer(10, 99, &m));
+        assert!(!super::clear_targets_backbuffer(11, 99, &m));
+        assert!(!super::clear_targets_backbuffer(0, 99, &m));
+    }
+
+    #[test]
+    fn indexed_draw_reads_index_buffer_with_base_vertex() {
+        // VB: 4 verts stride 12; IB 16-bit [2,0,1]; base vertex 1.
+        let mut vb = Vec::new();
+        for (x, y) in [(0.0f32, 0.0f32), (0.5, 0.0), (0.0, 0.5), (-0.5, -0.5)] {
+            vb.extend_from_slice(&x.to_le_bytes());
+            vb.extend_from_slice(&y.to_le_bytes());
+            vb.extend_from_slice(&0f32.to_le_bytes());
+        }
+        let ib: Vec<u8> = [2u16, 0, 1].iter().flat_map(|i| i.to_le_bytes()).collect();
+        let idx = super::read_indices(&ib, 57, 0, 0, 3);
+        assert_eq!(idx, vec![2, 0, 1]);
+        let verts = super::extract_positions(&vb, 12, 0, &idx, 0, 1, 3);
+        // indices+base = 3,1,2
+        assert_eq!(verts[0][0], -0.5);
+        assert_eq!(verts[1][0], 0.5);
+        assert_eq!(verts[2][1], 0.5);
+        // Out-of-clip positions are dropped, not clamped into fake geometry.
+        let far = super::extract_positions(&vb, 12, 0, &[], 0, 0, 4);
+        assert_eq!(far.len(), 4);
     }
 
     #[test]

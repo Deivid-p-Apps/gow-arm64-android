@@ -256,7 +256,7 @@ impl OffscreenTarget {
             [0.7, 0.7, 0.0, 1.0, 0.0],
             [-0.7, 0.7, 0.0, 0.0, 1.0],
         ];
-        let capacity = 256u32;
+        let capacity = 65536u32;
         let vbytes =
             unsafe { std::slice::from_raw_parts(verts.as_ptr() as *const u8, std::mem::size_of_val(&verts)) };
         let (vertex_buffer, vertex_memory) = create_host_buffer_sized(
@@ -326,6 +326,7 @@ impl OffscreenTarget {
     /// Overwrite the vertex stream (position+colour per vertex, 5 floats). Lets
     /// the D3D11 layer feed real geometry into the built-in scene pipeline.
     pub fn set_vertices(&mut self, dev: &NativeDevice, verts: &[[f32; 5]]) {
+        if verts.is_empty() { self.vertex_count = 0; return; }
         let bytes = unsafe {
             std::slice::from_raw_parts(verts.as_ptr() as *const u8, std::mem::size_of_val(verts))
         };
