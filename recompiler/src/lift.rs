@@ -902,9 +902,8 @@ fn emit(c: &mut String, insn: &Instruction, image_base: u64, iat: &std::collecti
             if insn.op0_kind() == OpKind::Memory || insn.op1_kind() == OpKind::Memory {
                 let (reg_idx, mem_idx) = if insn.op0_kind() == OpKind::Memory { (1, 0) } else { (0, 1) };
                 let n = mem_size(insn);
-                let old = operand_read(insn, mem_idx, image_base).unwrap_or_else(|| "0".into());
                 let val = operand_read(insn, reg_idx, image_base).unwrap_or_else(|| "0".into());
-                writeln!(c, "  {{ uint64_t _t = {old}; gow_store(cpu, {}, {val}, {n}); {} }}",
+                writeln!(c, "  {{ uint64_t _t = gow_xchg(cpu, {}, {val}, {n}); {} }}",
                     mem_expr(insn, image_base),
                     reg_write(reg_at(insn, reg_idx), "_t"))?;
             } else {
@@ -1128,7 +1127,7 @@ fn emit(c: &mut String, insn: &Instruction, image_base: u64, iat: &std::collecti
             let a = operand_read(insn, 0, image_base).unwrap_or_else(|| "0".into());
             let b = operand_read(insn, 1, image_base).unwrap_or_else(|| "0".into());
             if insn.op0_kind() == OpKind::Memory {
-                writeln!(c, "  {{ uint64_t _a = {a}; uint64_t _b = {b}; uint64_t _r = gow_add64(cpu, _a, _b, {w}); gow_store(cpu, {}, _r, {}); {} }}",
+                writeln!(c, "  {{ uint64_t _b = {b}; uint64_t _a = gow_xadd(cpu, {}, _b, {}); (void)gow_add64(cpu, _a, _b, {w}); {} }}",
                     mem_expr(insn, image_base), w / 8,
                     reg_write(insn.op1_register(), "_a"))?;
             } else {
@@ -1145,11 +1144,17 @@ fn emit(c: &mut String, insn: &Instruction, image_base: u64, iat: &std::collecti
             let w = op_width(insn, 1);
             let a = operand_read(insn, 0, image_base).unwrap_or_else(|| "0".into());
             let b = operand_read(insn, 1, image_base).unwrap_or_else(|| "0".into());
-            writeln!(c, "  {{ uint64_t _a = {a}; uint64_t _b = {b}; uint64_t _acc = GOW_REG(cpu, rax) & 0x{:x}ull; gow_sub64(cpu, _acc, _a, {w}); if (GOW_FLAGS(cpu) & (1<<6)) {{ {} gow_store(cpu, {}, _b, {}); }} else {{ {} }} }}",
-                if w==64 { u64::MAX } else { (1u64<<w)-1 },
-                reg_write(insn.op0_register(), "_b"),
-                mem_expr(insn, image_base), w/8,
-                reg_write(Register::RAX, "_a"))?;
+            if insn.op0_kind() == OpKind::Memory {
+                writeln!(c, "  {{ uint64_t _b = {b}; uint64_t _acc = GOW_REG(cpu, rax) & 0x{:x}ull; uint64_t _a = gow_cmpxchg(cpu, {}, _acc, _b, {}); gow_sub64(cpu, _acc, _a, {w}); if (!(GOW_FLAGS(cpu) & (1<<6))) {{ {} }} }}",
+                    if w==64 { u64::MAX } else { (1u64<<w)-1 },
+                    mem_expr(insn, image_base), w/8,
+                    reg_write(Register::RAX, "_a"))?;
+            } else {
+                writeln!(c, "  {{ uint64_t _a = {a}; uint64_t _b = {b}; uint64_t _acc = GOW_REG(cpu, rax) & 0x{:x}ull; gow_sub64(cpu, _acc, _a, {w}); if (GOW_FLAGS(cpu) & (1<<6)) {{ {} }} else {{ {} }} }}",
+                    if w==64 { u64::MAX } else { (1u64<<w)-1 },
+                    reg_write(insn.op0_register(), "_b"),
+                    reg_write(Register::RAX, "_a"))?;
+            }
             return Ok(false);
         }
         Lahf => { writeln!(c, "  gow_lahf(cpu);")?; return Ok(false); }

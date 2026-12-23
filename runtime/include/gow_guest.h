@@ -33,6 +33,9 @@ uint64_t gow_test_cc(GowCpu* cpu, uint32_t cc); /* 0=O,1=NO,2=B,3=AE,4=E,5=NE,6=
 /* --- memory ------------------------------------------------------------- */
 uint64_t gow_load(GowCpu* cpu, uint64_t addr, uint32_t size);   /* size 1/2/4/8 */
 void     gow_store(GowCpu* cpu, uint64_t addr, uint64_t v, uint32_t size);
+uint64_t gow_cmpxchg(GowCpu* cpu, uint64_t addr, uint64_t expected, uint64_t newv, uint32_t size);
+uint64_t gow_xchg(GowCpu* cpu, uint64_t addr, uint64_t v, uint32_t size);
+uint64_t gow_xadd(GowCpu* cpu, uint64_t addr, uint64_t v, uint32_t size);
 uint64_t gow_pop64(GowCpu* cpu);
 void     gow_push64(GowCpu* cpu, uint64_t v);
 void     gow_load128(GowCpu* cpu, uint64_t addr, uint8_t out[16]);

@@ -808,6 +808,46 @@ pub unsafe extern "C" fn gow_store(cpu: *mut GowCpu, addr: u64, v: u64, size: u3
     }
 }
 
+
+/// Atomic RMW helpers for lock cmpxchg/xchg/xadd. The lifted code used
+/// separate load+store with flag computation in between; a racing thread
+/// could store in that window and the first thread then overwrote it --
+/// the Async FileIO completion (xchg [node]=0) was resurrected to 3 by
+/// the main thread's poll (lock cmpxchg), hanging the boot forever.
+#[no_mangle]
+pub unsafe extern "C" fn gow_cmpxchg(cpu: *mut GowCpu, addr: u64, expected: u64, new: u64, size: u32) -> u64 {
+    if !plausible_mem(addr, size as u64) { return gow_load(cpu, addr, size); }
+    use std::sync::atomic::Ordering::SeqCst;
+    match size {
+        1 => (* (addr as *const std::sync::atomic::AtomicU8)).compare_exchange(expected as u8, new as u8, SeqCst, SeqCst).unwrap_or_else(|e| e) as u64,
+        2 => (* (addr as *const std::sync::atomic::AtomicU16)).compare_exchange(expected as u16, new as u16, SeqCst, SeqCst).unwrap_or_else(|e| e) as u64,
+        4 => (* (addr as *const std::sync::atomic::AtomicU32)).compare_exchange(expected as u32, new as u32, SeqCst, SeqCst).unwrap_or_else(|e| e) as u64,
+        _ => (* (addr as *const std::sync::atomic::AtomicU64)).compare_exchange(expected, new, SeqCst, SeqCst).unwrap_or_else(|e| e),
+    }
+}
+#[no_mangle]
+pub unsafe extern "C" fn gow_xchg(cpu: *mut GowCpu, addr: u64, val: u64, size: u32) -> u64 {
+    if !plausible_mem(addr, size as u64) { let o = gow_load(cpu, addr, size); gow_store(cpu, addr, val, size); return o; }
+    use std::sync::atomic::Ordering::SeqCst;
+    match size {
+        1 => (* (addr as *const std::sync::atomic::AtomicU8)).swap(val as u8, SeqCst) as u64,
+        2 => (* (addr as *const std::sync::atomic::AtomicU16)).swap(val as u16, SeqCst) as u64,
+        4 => (* (addr as *const std::sync::atomic::AtomicU32)).swap(val as u32, SeqCst) as u64,
+        _ => (* (addr as *const std::sync::atomic::AtomicU64)).swap(val, SeqCst),
+    }
+}
+#[no_mangle]
+pub unsafe extern "C" fn gow_xadd(cpu: *mut GowCpu, addr: u64, val: u64, size: u32) -> u64 {
+    if !plausible_mem(addr, size as u64) { let o = gow_load(cpu, addr, size); gow_store(cpu, addr, o.wrapping_add(val), size); return o; }
+    use std::sync::atomic::Ordering::SeqCst;
+    match size {
+        1 => (* (addr as *const std::sync::atomic::AtomicU8)).fetch_add(val as u8, SeqCst) as u64,
+        2 => (* (addr as *const std::sync::atomic::AtomicU16)).fetch_add(val as u16, SeqCst) as u64,
+        4 => (* (addr as *const std::sync::atomic::AtomicU32)).fetch_add(val as u32, SeqCst) as u64,
+        _ => (* (addr as *const std::sync::atomic::AtomicU64)).fetch_add(val, SeqCst),
+    }
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn gow_load128(cpu: *mut GowCpu, addr: u64, out: *mut u8) {
     // Same policy as gow_load: a wild address is logged and answered with

@@ -1463,6 +1463,13 @@ impl ImportResolver {
                 c.gpr.rax = self.files.seek(a0, 0, 1);
                 true
             }
+            (dll, "rewind") if dll.starts_with("api-ms-win-crt-") => {
+                // rewind(FILE*): seek to start. Was unimplemented: after the
+                // 4-byte magic probe the position stayed at 4.
+                self.files.seek(a0, 0, 0);
+                c.gpr.rax = 0;
+                true
+            }
             (dll, "feof") | (dll, "fflush") | (dll, "ferror") if dll.starts_with("api-ms-win-crt-") => {
                 c.gpr.rax = 0;
                 true
