@@ -549,6 +549,13 @@ pub fn create_out_arg(slot: usize) -> Option<usize> {
     })
 }
 
+/// Creation desc per resource object, so GetDesc returns what the guest
+/// created (zeroed desc made it read width/height 0).
+fn resource_descs() -> &'static Mutex<std::collections::HashMap<u64, [u8; 0x60]>> {
+    static M: OnceLock<Mutex<std::collections::HashMap<u64, [u8; 0x60]>>> = OnceLock::new();
+    M.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
+
 fn make_resource_vtable() -> u64 {
     // Generic ID3D11Resource/View/State: QI/AddRef/Release, GetDevice (3),
     // GetPrivateData/SetPrivateData/SetPrivateDataInterface (4/5/6),
@@ -566,13 +573,28 @@ fn make_resource_vtable() -> u64 {
     let get_desc = hostcall::register(|cpu| unsafe {
         let c = &mut *cpu;
         let out = arg(c, 1);
-        if out != 0 {
-            std::ptr::write_bytes(out as *mut u8, 0, 0x60);
+        if out != 0 && crate::dispatch::plausible_mem(out, 0x60) {
+            let desc = resource_descs().lock().unwrap().get(&arg(c, 0)).copied();
+            match desc {
+                Some(d) => std::ptr::copy_nonoverlapping(d.as_ptr(), out as *mut u8, 0x60),
+                None => std::ptr::write_bytes(out as *mut u8, 0, 0x60),
+            }
+        }
+        c.gpr.rax = S_OK;
+    });
+    let get_type = hostcall::register(|cpu| unsafe {
+        // ID3D11Resource::GetType(this, D3D11_RESOURCE_DIMENSION*)
+        let c = &mut *cpu;
+        let out = arg(c, 1);
+        if out != 0 && crate::dispatch::plausible_mem(out, 4) {
+            *(out as *mut u32) = 3; // TEXTURE2D
         }
         c.gpr.rax = S_OK;
     });
     hostcall::build_vtable(
-        &[(0, query), (1, addref), (2, release), (3, get_device), (9, get_desc)],
+        &[(0, query), (1, addref), (2, release), (3, get_device),
+          (7, get_type), (8, get_desc), (9, get_desc), (10, get_desc),
+          (11, get_desc), (12, get_desc), (13, get_desc)],
         VT_LEN,
     )
 }
@@ -589,6 +611,12 @@ fn make_create_handler(slot: usize) -> u64 {
         }
         let vt = state().lock().unwrap().resource_vt;
         let obj = make_com_object(vt);
+        let desc_ptr = if (7..=10).contains(&slot) { arg(c, 2) } else { arg(c, 1) };
+        if desc_ptr != 0 && crate::dispatch::plausible_mem(desc_ptr, 0x60) {
+            let mut d = [0u8; 0x60];
+            std::ptr::copy_nonoverlapping(desc_ptr as *const u8, d.as_mut_ptr(), 0x60);
+            resource_descs().lock().unwrap().insert(obj, d);
+        }
         store_out(out, obj);
         crate::glog!("[gow.vk.native.d3d11] ID3D11Device::Create slot={slot} -> 0x{obj:x}");
         c.gpr.rax = S_OK;
@@ -651,7 +679,7 @@ fn make_swapchain() -> u64 {
     let present = hostcall::register(|cpu| unsafe {
         let c = &mut *cpu;
         let n = state().lock().unwrap().frames.fetch_add(1, Ordering::Relaxed);
-        if n < 3 {
+        if n < 5 || n % 60 == 0 {
             crate::glog!("[gow.vk.native.d3d11] IDXGISwapChain::Present (frame {n})");
         }
         if !crate::vk_native::bridge::is_enabled() {
@@ -911,6 +939,9 @@ fn make_d3d11_context() -> u64 {
             (41, draw), (42, draw), (43, ok()),
             (46, ok()), (47, ok()), (48, ok()), (49, ok()),
             (51, ok()), (52, ok()), (53, ok()), (54, ok()), (57, ok()),
+            (59, ok()), (60, ok()), (61, ok()), (62, ok()), (63, ok()),
+            (64, ok()), (65, ok()), (66, ok()), (67, ok()), (68, ok()),
+            (69, ok()), (70, ok()), (71, ok()),
             (109, ok()), // ClearState
             (110, ok()), // Flush
             (111, ok()), // GetType
