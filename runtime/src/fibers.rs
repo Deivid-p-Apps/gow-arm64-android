@@ -43,11 +43,14 @@ struct Ctl {
     /// registration (allocator pool index at TLS+0xc) must follow the
     /// switch, not stay with the fiber's birth thread.
     cpu: AtomicU64,
+    /// ConvertThreadToFiber cell: its CPU *is* a thread CPU, whose TLS
+    /// array must never be overwritten by an incoming switch.
+    is_convert: std::sync::atomic::AtomicBool,
 }
 
 impl Ctl {
     fn new() -> Self {
-        Self { turn: Mutex::new(false), cv: Condvar::new(), return_to: AtomicU64::new(0), cpu: AtomicU64::new(0) }
+        Self { turn: Mutex::new(false), cv: Condvar::new(), return_to: AtomicU64::new(0), cpu: AtomicU64::new(0), is_convert: std::sync::atomic::AtomicBool::new(false) }
     }
 
     /// Block until this fiber is granted the baton, then consume it.
@@ -142,6 +145,7 @@ pub unsafe fn create(cpu: *mut GowCpu, start_rva: u64, param: u64) -> u64 {
 /// can switch back to it.
 pub unsafe fn convert_current(cpu: *mut GowCpu) -> u64 {
     let (h, ctl) = current_or_convert();
+    ctl.is_convert.store(true, Ordering::Relaxed);
     ctl.cpu.store(cpu as u64, Ordering::Relaxed);
     h
 }
@@ -177,7 +181,7 @@ pub unsafe fn switch(cpu: *mut GowCpu, target: u64) {
         std::thread::sleep(std::time::Duration::from_millis(1));
     }
     let tcpu = tc.cpu.load(Ordering::Relaxed);
-    if tcpu != 0 && !cpu.is_null() {
+    if tcpu != 0 && !cpu.is_null() && !tc.is_convert.load(Ordering::Relaxed) {
         let caller_tls = *(((*cpu).teb + 0x58) as *const u64);
         let target_teb = (*(tcpu as *mut GowCpu)).teb;
         if caller_tls != 0 && target_teb != 0 {

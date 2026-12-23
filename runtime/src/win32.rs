@@ -1158,6 +1158,14 @@ impl ImportResolver {
                 c.gpr.rax = 1; true
             }
             ("kernel32.dll", "SetErrorMode") | ("kernel32.dll", "SetThreadPriority") => { c.gpr.rax = 0; true }
+            ("secur32.dll", "InitSecurityInterfaceA") | ("secur32.dll", "InitSecurityInterfaceW") => {
+                // PSecurityFunctionTable: fn-ptr fields the game may call
+                // through; give it a table of counted notimpl thunks instead
+                // of NULL (which it would dereference).
+                static TABLE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+                c.gpr.rax = *TABLE.get_or_init(|| crate::hostcall::build_vtable(&[], 64));
+                true
+            }
             ("kernel32.dll", "SetThreadExecutionState") => {
                 // Previous state; ES_CONTINUOUS set means the call succeeded.
                 // Returning 0 (unimplemented default) reads as failure.
