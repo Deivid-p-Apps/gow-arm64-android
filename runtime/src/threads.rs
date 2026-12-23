@@ -55,6 +55,7 @@ impl SyncObjects {
     /// Create a counting semaphore with `initial` units (D019).
     pub fn create_semaphore(&self, initial: i64) -> u64 {
         let id = self.next.fetch_add(1, Ordering::Relaxed);
+        crate::glog!("[gow.sync] CreateSemaphore initial={initial} -> 0x{id:x}");
         self.semas.lock().unwrap().insert(id, Arc::new((Mutex::new(initial.max(0)), Condvar::new())));
         id
     }
@@ -109,7 +110,8 @@ impl SyncObjects {
     /// and notify. Both use notify_all: a wake-one that races with a new
     /// sleeper is safer over-waking than under-waking.
     pub fn cv_wake(&self, addr: u64, _all: bool) {
-        if let Some(cv) = self.cvs.lock().unwrap().get(&addr).cloned() {
+        let cv = self.cvs.lock().unwrap().get(&addr).cloned();
+        if let Some(cv) = cv {
             let (lock, cvd) = &*cv;
             *lock.lock().unwrap() += 1;
             cvd.notify_all();
@@ -118,7 +120,14 @@ impl SyncObjects {
     /// Returns true if the object became signalled (WAIT_OBJECT_0), false on a
     /// zero-timeout wait (WAIT_TIMEOUT).
     pub fn wait(&self, handle: u64, timeout_ms: u64) -> bool {
-        if let Some(s) = self.semas.lock().unwrap().get(&handle).cloned() {
+        {
+            static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            if N.fetch_add(1, Ordering::Relaxed) < 32 {
+                crate::glog!("[gow.sync] Wait h=0x{handle:x} timeout={timeout_ms}");
+            }
+        }
+        let sema = self.semas.lock().unwrap().get(&handle).cloned();
+        if let Some(s) = sema {
             let (lock, cv) = &*s;
             let mut c = lock.lock().unwrap();
             if *c > 0 { *c -= 1; return true; }
@@ -141,11 +150,13 @@ impl SyncObjects {
             *c -= 1;
             return true;
         }
-        if let Some(m) = self.mutexes.lock().unwrap().get(&handle).cloned() {
+        let mutex = self.mutexes.lock().unwrap().get(&handle).cloned();
+        if let Some(m) = mutex {
             let _guard = m.lock().unwrap();
             return true;
         }
-        if let Some(e) = self.events.lock().unwrap().get(&handle).cloned() {
+        let event = self.events.lock().unwrap().get(&handle).cloned();
+        if let Some(e) = event {
             let (lock, cv) = &*e;
             let mut s = lock.lock().unwrap();
             if *s { return true; }
@@ -159,10 +170,12 @@ impl SyncObjects {
     /// Non-blocking "is this object signalled right now" for
     /// WaitForMultipleObjects (D019). Does not consume anything.
     pub fn poll(&self, handle: u64) -> bool {
-        if let Some(s) = self.semas.lock().unwrap().get(&handle).cloned() {
+        let sema = self.semas.lock().unwrap().get(&handle).cloned();
+        if let Some(s) = sema {
             return *s.0.lock().unwrap() > 0;
         }
-        if let Some(e) = self.events.lock().unwrap().get(&handle).cloned() {
+        let event = self.events.lock().unwrap().get(&handle).cloned();
+        if let Some(e) = event {
             return *e.0.lock().unwrap();
         }
         if self.mutexes.lock().unwrap().contains_key(&handle) {
@@ -171,7 +184,8 @@ impl SyncObjects {
         false
     }
     pub fn set_event(&self, handle: u64, signalled: bool) {
-        if let Some(e) = self.events.lock().unwrap().get(&handle).cloned() {
+        let event = self.events.lock().unwrap().get(&handle).cloned();
+        if let Some(e) = event {
             let (lock, cv) = &*e;
             *lock.lock().unwrap() = signalled;
             if signalled { cv.notify_all(); }
@@ -338,4 +352,25 @@ impl ThreadTable {
 
 impl Default for ThreadTable {
     fn default() -> Self { Self::new() }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn waiting_on_semaphore_does_not_block_creating_another() {
+        // wait() held the semas map lock across the condvar block (temporary
+        // guard in the if-let scrutinee), so CreateSemaphore on the main
+        // thread deadlocked behind a waiting worker.
+        let sync = std::sync::Arc::new(super::SyncObjects::new());
+        let h = sync.create_semaphore(0);
+        let s2 = sync.clone();
+        let waiter = std::thread::spawn(move || s2.wait(h, 500));
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let start = std::time::Instant::now();
+        let h2 = sync.create_semaphore(1);
+        assert_ne!(h2, 0);
+        assert!(start.elapsed() < std::time::Duration::from_millis(200),
+            "create blocked behind waiter for {:?}", start.elapsed());
+        assert!(!waiter.join().unwrap());
+    }
 }

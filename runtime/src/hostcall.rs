@@ -12,14 +12,14 @@
 //! `GowCpu` pointer. The handler reads/writes the guest register file itself.
 
 use crate::dispatch::GowCpu;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 /// Base of the pseudo-address range used for host thunks. Must not overlap the
 /// guest image (0x140000000) or real host memory.
 pub const THUNK_BASE: u64 = 0x0000_0a00_0000_0000;
 const THUNK_STRIDE: u64 = 0x10;
 
-type Handler = Box<dyn Fn(*mut GowCpu) + Send + Sync>;
+type Handler = Arc<dyn Fn(*mut GowCpu) + Send + Sync>;
 
 static THUNKS: Mutex<Vec<Option<Handler>>> = Mutex::new(Vec::new());
 
@@ -27,7 +27,7 @@ static THUNKS: Mutex<Vec<Option<Handler>>> = Mutex::new(Vec::new());
 pub fn register<F: Fn(*mut GowCpu) + Send + Sync + 'static>(f: F) -> u64 {
     let mut t = THUNKS.lock().unwrap();
     let idx = t.len() as u64;
-    t.push(Some(Box::new(f)));
+    t.push(Some(Arc::new(f)));
     THUNK_BASE + idx * THUNK_STRIDE
 }
 
@@ -66,13 +66,19 @@ pub unsafe fn call(addr: u64, cpu: *mut GowCpu) -> bool {
         return false;
     }
     let idx = ((addr - THUNK_BASE) / THUNK_STRIDE) as usize;
-    let t = THUNKS.lock().unwrap();
-    if let Some(Some(h)) = t.get(idx) {
-        h(cpu);
-        true
-    } else {
-        false
-    }
+    // Clone the handler and DROP the lock before running it: handlers block
+    // (WaitForSingleObject) and register new thunks (GetProcAddress), and
+    // holding THUNKS across either deadlocks every other thread's import/COM
+    // call behind the waiter (main thread stuck in CreateSemaphoreA).
+    let handler = {
+        let t = THUNKS.lock().unwrap();
+        match t.get(idx) {
+            Some(Some(h)) => h.clone(),
+            _ => return false,
+        }
+    };
+    handler(cpu);
+    true
 }
 
 /// Build a COM-style vtable: an array of thunk pseudo-addresses laid out at the
@@ -97,3 +103,23 @@ pub fn build_vtable(slots: &[(usize, u64)], len: usize) -> u64 {
     ptr
 }
 
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn handler_can_register_and_block_without_holding_thunk_lock() {
+        // A handler that blocks (WaitForSingleObject) or registers a new
+        // thunk must not hold the THUNKS mutex: another thread calling any
+        // import/COM method would deadlock behind it (main thread stuck in
+        // CreateSemaphoreA behind a waiting worker).
+        let inner = std::sync::Arc::new(std::sync::Mutex::new(0u64));
+        let inner2 = inner.clone();
+        let addr = super::register(move |_cpu| {
+            let a = super::register(|_c| {});
+            *inner2.lock().unwrap() = a;
+        });
+        let cpu = std::ptr::null_mut(); // handler ignores it
+        assert!(unsafe { super::call(addr, cpu) });
+        assert_ne!(*inner.lock().unwrap(), 0);
+    }
+}
