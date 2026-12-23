@@ -1284,7 +1284,11 @@ impl ImportResolver {
             ("kernel32.dll", "SetUnhandledExceptionFilter") | ("kernel32.dll", "UnhandledExceptionFilter") => {
                 c.gpr.rax = 1; true
             }
-            ("kernel32.dll", "SetErrorMode") | ("kernel32.dll", "SetThreadPriority") => { c.gpr.rax = 0; true }
+            ("kernel32.dll", "SetErrorMode") => { c.gpr.rax = 0; true }
+            // SetThreadPriority returns BOOL: 0 made Wwise BankManager init
+            // fail (bb9280 -> 2), aborting SoundEngine::Init before bb8f90,
+            // leaving allocator global [0x14242e268]=0 for the whole boot.
+            ("kernel32.dll", "SetThreadPriority") | ("kernel32.dll", "SetThreadPriorityBoost") => { c.gpr.rax = 1; true }
             ("secur32.dll", "InitSecurityInterfaceA") | ("secur32.dll", "InitSecurityInterfaceW") => {
                 // PSecurityFunctionTable: fn-ptr fields the game may call
                 // through; give it a table of counted notimpl thunks instead
