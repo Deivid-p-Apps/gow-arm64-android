@@ -788,13 +788,20 @@ fn emit(c: &mut String, insn: &Instruction, image_base: u64, iat: &std::collecti
                 // operand_read emits the proper gow_load of the slot.
                 let loaded = operand_read(insn, 0, image_base)
                     .unwrap_or_else(|| format!("gow_load(cpu, {}, 8)", mem_expr(insn, image_base)));
-                writeln!(c, "  gow_push64(cpu, 0x{ret:x}u);")?;
-                writeln!(c, "  gow_call_ptr(cpu, (uint64_t)({loaded}));")?;
+                // Evaluate target BEFORE pushing the return address:
+                // `call [rsp+disp]` would otherwise read the slot the push
+                // just overwrote (return RVA called as function).
+                writeln!(c, "  {{ uint64_t _tgt = (uint64_t)({loaded});")?;
+                writeln!(c, "    gow_push64(cpu, 0x{ret:x}u);")?;
+                writeln!(c, "    gow_call_ptr(cpu, _tgt); }}")?;
                 writeln!(c, "  gow_pop64(cpu);")?;
             } else {
-                writeln!(c, "  gow_push64(cpu, 0x{ret:x}u);")?;
                 match operand_read(insn, 0, image_base) {
-                    Some(e) => writeln!(c, "  gow_call_ptr(cpu, (uint64_t)({e}));")?,
+                    Some(e) => {
+                        writeln!(c, "  {{ uint64_t _tgt = (uint64_t)({e});")?;
+                        writeln!(c, "    gow_push64(cpu, 0x{ret:x}u);")?;
+                        writeln!(c, "    gow_call_ptr(cpu, _tgt); }}")?;
+                    }
                     None => { trap(c, insn, image_base, unimpl, un)?; }
                 }
                 writeln!(c, "  gow_pop64(cpu);")?;

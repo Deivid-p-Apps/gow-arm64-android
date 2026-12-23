@@ -966,7 +966,12 @@ impl ImportResolver {
                 // start = R8, parameter = R9, flags = 5th arg. CREATE_SUSPENDED
                 // (0x4) means the engine wants to finish wiring the thread's
                 // struct before it runs, so honour it.
-                let start = a2;
+                // Start address is a guest VA; spawn_ex wants an RVA
+                // (passing the VA truncated 0x140c20830 -> 0x40c20830 and
+                // the worker died at dispatch).
+                let start = if a2 >= c.image_base && a2 < c.image_base + c.image_size {
+                    a2 - c.image_base
+                } else { a2 };
                 let param = a3;
                 let flags = if okp(arg(0), 4) { *(arg(0) as *const u32) as u64 } else { 0 };
                 let suspended = flags & 0x4 != 0;
@@ -992,6 +997,21 @@ impl ImportResolver {
                 if n < 8 {
                     crate::glog!("[gow.win32] TerminateProcess(0x{a0:x}, status=0x{a1:x}) ignored — caller_rva=0x{:x} rsp=0x{:x}",
                         crate::crashlog::current_rva(), c.gpr.rsp);
+                    // Return addresses on the guest stack: which assert/abort
+                    // path fired (caller attribution was wrong before the
+                    // thread-local CURRENT_CPU fix).
+                    let mut ras = String::new();
+                    for i in 0..128u64 {
+                        let a = c.gpr.rsp + i * 8;
+                        if okp(a, 8) {
+                            let v = *(a as *const u64);
+                            if v >= c.image_base && v < c.image_base + 0xd50000 {
+                                ras.push_str(&format!(" 0x{:x}", v - c.image_base));
+                            }
+                        }
+                    }
+                    crate::glog!("[gow.win32]   stack RAs:{ras}");
+                    crate::glog!("[gow.win32]   call trace: {}", crate::dispatch::format_trace(c));
                 }
                 c.gpr.rax = 1;
                 true
@@ -1160,7 +1180,17 @@ impl ImportResolver {
                 // wrote into the module handle in RCX).
                 let s: String = match module_name_of(a0) {
                     Some(dll) => format!("C:\\Windows\\System32\\{dll}"),
-                    None => self.files.translate("GoW.exe").to_string_lossy().into_owned(),
+                    None => {
+                        // The exe lives in <gamedir>/GodOfWar/ when the
+                        // supplied root is the parent; paths the game derives
+                        // from the module (exec\...) must anchor there.
+                        let nested = self.files.translate("GodOfWar/GoW.exe");
+                        if nested.exists() {
+                            nested.to_string_lossy().into_owned()
+                        } else {
+                            self.files.translate("GoW.exe").to_string_lossy().into_owned()
+                        }
+                    }
                 };
                 let wide = func.ends_with('W');
                 // nSize is in CHARACTERS (wchars for W), not bytes. The old
@@ -1241,6 +1271,14 @@ impl ImportResolver {
                     "ord#1" | "XInputGetCapabilities" => { c.gpr.rax = 0x48f; true }
                     _ => { c.gpr.rax = 0x48f; true }
                 }
+            }
+            (dll, f) if dll.starts_with("atidxx") || dll.starts_with("atiadl") => {
+                // AMD extension entry points: fail cleanly (E_FAIL) so the
+                // engine falls back to plain D3D11CreateDeviceAndSwapChain
+                // instead of consuming a residual rax as a device/ext ptr.
+                crate::glog!("[gow.amd] {dll}!{f} -> E_FAIL (fallback)");
+                c.gpr.rax = 0x8000_4005;
+                true
             }
             ("steam_api64.dll", f) | ("steam_api.dll", f) => {
                 // Steamworks stubs (Init succeeds, callbacks accepted). Real

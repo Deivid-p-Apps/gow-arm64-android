@@ -5,19 +5,26 @@
 
 use crate::dispatch::GowCpu;
 
-static mut CURRENT_CPU: *mut GowCpu = std::ptr::null_mut();
+thread_local! {
+    static CURRENT_CPU: std::cell::Cell<*mut GowCpu> =
+        const { std::cell::Cell::new(std::ptr::null_mut()) };
+}
+fn current_cpu() -> *mut GowCpu {
+    CURRENT_CPU.try_with(|c| c.get()).unwrap_or(std::ptr::null_mut())
+}
 
 pub fn set_current_cpu(cpu: *mut GowCpu) {
-    unsafe { CURRENT_CPU = cpu; }
+    let _ = CURRENT_CPU.try_with(|c| c.set(cpu));
 }
 
 /// RIP-relative guest address of the currently running CPU (diagnostics).
 pub fn current_rva() -> u64 {
     unsafe {
-        if CURRENT_CPU.is_null() {
+        let cur = current_cpu();
+        if cur.is_null() {
             return 0;
         }
-        let c = &*CURRENT_CPU;
+        let c = &*cur;
         c.rip.wrapping_sub(c.image_base)
     }
 }
@@ -26,10 +33,11 @@ pub fn current_rva() -> u64 {
 /// heap to refuse backing a page that would shadow real game code/data.
 pub fn image_range() -> Option<(u64, u64)> {
     unsafe {
-        if CURRENT_CPU.is_null() {
+        let cur = current_cpu();
+        if cur.is_null() {
             return None;
         }
-        let c = &*CURRENT_CPU;
+        let c = &*cur;
         Some((c.image_base, c.image_base + c.image_size))
     }
 }
@@ -54,7 +62,7 @@ const SIGABRT: i32 = 6;
 
 extern "C" fn handler(sig: i32, info: *mut std::ffi::c_void, ucontext: *mut std::ffi::c_void) {
     unsafe {
-        let cpu = CURRENT_CPU;
+        let cpu = current_cpu();
         let pc = read_pc(ucontext);
         // siginfo_t: si_signo(0), si_errno(4), si_code(8), then for a fault the
         // address is at offset 16 on aarch64 Linux/Android.
