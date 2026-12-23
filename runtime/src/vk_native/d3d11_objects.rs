@@ -581,6 +581,12 @@ pub fn format_bpp(fmt: u32) -> usize {
     }
 }
 
+/// Shader bytecode per shader object (for DXBC translation).
+fn shader_data() -> &'static Mutex<std::collections::HashMap<u64, Vec<u8>>> {
+    static M: OnceLock<Mutex<std::collections::HashMap<u64, Vec<u8>>>> = OnceLock::new();
+    M.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
+
 /// IA state: bound vertex buffer object + stride/offset.
 fn ia_state() -> &'static Mutex<(u64, u32, u32)> {
     static M: OnceLock<Mutex<(u64, u32, u32)>> = OnceLock::new();
@@ -594,7 +600,7 @@ struct CtxState {
     ib: u64, ib_format: u32, ib_offset: u32,
     topology: u32, layout: u64, vs: u64, ps: u64,
     rtvs: Vec<u64>, viewport: [f32; 6],
-    ps_srv0: u64, vs_cb0: u64,
+    ps_srvs: Vec<u64>, ps_cbs: Vec<u64>, vs_cb0: u64, cs_uavs: Vec<u64>,
 }
 fn ctx_state() -> &'static Mutex<CtxState> {
     static M: OnceLock<Mutex<CtxState>> = OnceLock::new();
@@ -778,6 +784,22 @@ fn make_create_handler(slot: usize) -> u64 {
         }
         if matches!(slot, 12 | 15 | 18) {
             // Create{Vertex,Pixel,Compute}Shader(bytecode, len, linkage, out)
+            let (bc, len) = (arg(c, 1), arg(c, 2) as usize);
+            if bc != 0 && len > 0 && len <= (4 << 20)
+                && crate::dispatch::plausible_mem(bc, len as u64) {
+                let bytes = std::slice::from_raw_parts(bc as *const u8, len).to_vec();
+                if let Ok(dir) = std::env::var("GOW_DUMP_SHADERS") {
+                    use std::collections::hash_map::DefaultHasher;
+                    use std::hash::{Hash, Hasher};
+                    let mut h = DefaultHasher::new();
+                    bytes.hash(&mut h);
+                    let path = format!("{dir}/slot{slot}-{:016x}.dxbc", h.finish());
+                    if !std::path::Path::new(&path).exists() {
+                        let _ = std::fs::write(&path, &bytes);
+                    }
+                }
+                shader_data().lock().unwrap().insert(obj, bytes);
+            }
             static LOGGED: AtomicU64 = AtomicU64::new(0);
             if LOGGED.fetch_add(1, Ordering::Relaxed) < 20 {
                 crate::glog!("[gow.vk.native.d3d11] CreateShader slot={slot} obj=0x{obj:x} bytecode=0x{:x} len={}",
@@ -1032,8 +1054,16 @@ fn make_draw_handler(slot: usize) -> u64 {
             let ti = texture_info().lock().unwrap();
             for r in &st.rtvs {
                 let res = vr.get(r).copied().unwrap_or(0);
-                crate::glog!("[gow.vk.native.d3d11]   rtv=0x{r:x} res=0x{res:x} tex={:?} srv0=0x{:x} srvres=0x{:x}",
-                    ti.get(&res), st.ps_srv0, vr.get(&st.ps_srv0).copied().unwrap_or(0));
+                let srvs: Vec<String> = st.ps_srvs.iter().enumerate()
+                    .filter(|(_, &v)| v != 0)
+                    .map(|(i, &v)| { let r = vr.get(&v).copied().unwrap_or(0);
+                        format!("t{i}=0x{v:x}->0x{r:x}{:?}", ti.get(&r)) }).collect();
+                let uavs: Vec<String> = st.cs_uavs.iter().enumerate()
+                    .filter(|(_, &v)| v != 0)
+                    .map(|(i, &v)| { let r = vr.get(&v).copied().unwrap_or(0);
+                        format!("u{i}=0x{v:x}->0x{r:x}{:?}", ti.get(&r)) }).collect();
+                crate::glog!("[gow.vk.native.d3d11]   rtv=0x{r:x} res=0x{res:x} tex={:?} srvs={srvs:?} uavs={uavs:?} cbs={:x?}",
+                    ti.get(&res), st.ps_cbs);
             }
         }
         // Only draws into the backbuffer RTV can reach the window.
@@ -1214,6 +1244,21 @@ fn make_d3d11_context() -> u64 {
             let rtvs: Vec<u64> = (0..num.min(8)).map(|i| *((pp as *const u64).add(i))).collect();
             ctx_state().lock().unwrap().rtvs = rtvs;
         }
+        // Stack-passed UINTs arrive with garbage high bits (0x71bb00000002);
+        // the low 32 bits are the value.
+        let (ustart, unum, upp) = ((arg(c, 4) & 0xffff_ffff) as usize,
+            (arg(c, 5) & 0xffff_ffff) as usize, arg(c, 6));
+        static LOGGED: AtomicU64 = AtomicU64::new(0);
+        if LOGGED.fetch_add(1, Ordering::Relaxed) < 10 {
+            crate::glog!("[gow.vk.native.d3d11] OMSetRTAndUAV args=[{:x} {:x} {:x} {:x} {:x} {:x} {:x} {:x}]",
+                arg(c,1),arg(c,2),arg(c,3),arg(c,4),arg(c,5),arg(c,6),arg(c,7),arg(c,8));
+        }
+        if upp != 0 && unum <= 64 && crate::dispatch::plausible_mem(upp, (unum * 8) as u64) {
+            let mut st = ctx_state().lock().unwrap();
+            if st.cs_uavs.len() < ustart + unum { st.cs_uavs.resize(ustart + unum, 0); }
+            for i in 0..unum { st.cs_uavs[ustart + i] = *((upp as *const u64).add(i)); }
+            crate::glog!("[gow.vk.native.d3d11]   uavs captured {:x?}", &st.cs_uavs[ustart..ustart+unum]);
+        }
         c.gpr.rax = S_OK; });
     let update_sub = hostcall::register(|cpu| unsafe {
         // UpdateSubresource(this, dst, subres, box, srcData, rowPitch, depthPitch)
@@ -1272,10 +1317,43 @@ fn make_d3d11_context() -> u64 {
         }
         c.gpr.rax = S_OK; });
     let set_ps_srv = hostcall::register(|cpu| unsafe {
+        // PSSetShaderResources(this, StartSlot, NumViews, ppSRVs)
         let c = &mut *cpu;
-        let pp = arg(c, 3);
-        if pp != 0 && crate::dispatch::plausible_mem(pp, 8) {
-            ctx_state().lock().unwrap().ps_srv0 = *(pp as *const u64);
+        let (start, num, pp) = (arg(c, 1) as usize, arg(c, 2) as usize, arg(c, 3));
+        static LOGGED: AtomicU64 = AtomicU64::new(0);
+        if LOGGED.fetch_add(1, Ordering::Relaxed) < 10 {
+            crate::glog!("[gow.vk.native.d3d11] PSSetShaderResources start={start} num={num} pp=0x{pp:x}");
+        }
+        if pp != 0 && num <= 128 && crate::dispatch::plausible_mem(pp, (num * 8) as u64) {
+            let mut st = ctx_state().lock().unwrap();
+            if st.ps_srvs.len() < start + num { st.ps_srvs.resize(start + num, 0); }
+            for i in 0..num { st.ps_srvs[start + i] = *((pp as *const u64).add(i)); }
+        }
+        c.gpr.rax = S_OK; });
+    let set_ps_cb = hostcall::register(|cpu| unsafe {
+        let c = &mut *cpu;
+        let (start, num, pp) = (arg(c, 1) as usize, arg(c, 2) as usize, arg(c, 3));
+        if pp != 0 && num <= 14 && crate::dispatch::plausible_mem(pp, (num * 8) as u64) {
+            let mut st = ctx_state().lock().unwrap();
+            if st.ps_cbs.len() < start + num { st.ps_cbs.resize(start + num, 0); }
+            for i in 0..num { st.ps_cbs[start + i] = *((pp as *const u64).add(i)); }
+        }
+        c.gpr.rax = S_OK; });
+    let log_srv = |name: &'static str| hostcall::register(move |cpu| unsafe {
+        let c = &mut *cpu;
+        static LOGGED: AtomicU64 = AtomicU64::new(0);
+        if LOGGED.fetch_add(1, Ordering::Relaxed) < 20 {
+            crate::glog!("[gow.vk.native.d3d11] {name} start={} num={}", arg(c,1), arg(c,2));
+        }
+        c.gpr.rax = S_OK; });
+    let set_cs_uav = hostcall::register(|cpu| unsafe {
+        // CSSetUnorderedAccessViews(this, StartSlot, Num, ppUAVs, pCounts)
+        let c = &mut *cpu;
+        let (start, num, pp) = (arg(c, 1) as usize, arg(c, 2) as usize, arg(c, 3));
+        if pp != 0 && num <= 64 && crate::dispatch::plausible_mem(pp, (num * 8) as u64) {
+            let mut st = ctx_state().lock().unwrap();
+            if st.cs_uavs.len() < start + num { st.cs_uavs.resize(start + num, 0); }
+            for i in 0..num { st.cs_uavs[start + i] = *((pp as *const u64).add(i)); }
         }
         c.gpr.rax = S_OK; });
     let set_vs_cb = hostcall::register(|cpu| unsafe {
@@ -1305,17 +1383,25 @@ fn make_d3d11_context() -> u64 {
             (44, set_vp),    // RSSetViewports
             (45, ok()),      // RSSetScissorRects
             (50, clear_rtv), // ClearRenderTargetView
-            (7, set_vs_cb), (8, set_ps_srv), (10, ok()), (16, ok()),
+            (7, set_vs_cb), (8, set_ps_srv), (10, ok()), (16, set_ps_cb),
             (14, map),       // Map
             (15, ok()),      // Unmap
-            (22, ok()), (23, ok()), (25, ok()), (26, ok()),
-            (27, ok()), (28, ok()), (34, set_rt_uav), (35, ok()), (36, ok()),
+            (22, ok()), (23, ok()), (25, log_srv("VSSetShaderResources")), (26, ok()), (31, log_srv("GSSetShaderResources")), (32, ok()),
+            (27, ok()), (28, ok()),
+            (29, hostcall::register(|cpu| unsafe {
+                let c = &mut *cpu;
+                let (out, size) = (arg(c, 2), arg(c, 3) as usize);
+                if out != 0 && size <= 256 && crate::dispatch::plausible_mem(out, size as u64) {
+                    std::ptr::write_bytes(out as *mut u8, 0, size);
+                }
+                c.gpr.rax = S_OK; })),
+            (34, set_rt_uav), (35, ok()), (36, ok()),
             (37, ok()), (38, make_draw_handler(38)), (39, make_draw_handler(39)), (40, make_draw_handler(40)),
             (41, make_draw_handler(41)), (42, make_draw_handler(42)), (43, ok()),
             (46, copy_sub), (47, copy_res), (48, update_sub), (49, ok()),
             (51, ok()), (52, ok()), (53, ok()), (54, ok()), (57, resolve),
             (59, ok()), (60, ok()), (61, ok()), (62, ok()), (63, ok()),
-            (64, ok()), (65, ok()), (66, ok()), (67, ok()), (68, ok()),
+            (64, ok()), (65, ok()), (66, ok()), (67, log_srv("CSSetShaderResources")), (68, set_cs_uav),
             (69, ok()), (70, ok()), (71, ok()),
             (109, ok()), // ClearState
             (110, ok()), // Flush
