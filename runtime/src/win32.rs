@@ -261,6 +261,55 @@ impl ImportResolver {
                 true
             }
             ("kernel32.dll", "GetTickCount") | ("kernel32.dll", "GetTickCount64") => { c.gpr.rax = qpc() / 1_000_000; true }
+            ("kernel32.dll", "GetPrivateProfileStringA") => {
+                // (section, key, default, out, size, file): no INI on disk, so
+                // answer the caller's default exactly like Windows would for a
+                // missing file. Unimplemented left RAX garbage and the buffer
+                // untouched 40x during boot (config probe).
+                let section = read_cstr(a0, false);
+                let key = read_cstr(a1, false);
+                let default = read_cstr(a2, false);
+                let size = a4 as usize;
+                static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 40 {
+                    crate::glog!("[gow.win32] GetPrivateProfileStringA [{section}] {key} default={default:?}");
+                }
+                let bytes = default.as_bytes();
+                let n = bytes.len().min(size.saturating_sub(1));
+                if okp(a3, (n + 1) as u64) {
+                    std::ptr::copy_nonoverlapping(bytes.as_ptr(), a3 as *mut u8, n);
+                    *((a3 as *mut u8).add(n)) = 0;
+                }
+                c.gpr.rax = n as u64;
+                true
+            }
+            ("kernel32.dll", "GetFileTime") => {
+                // (handle, creation, access, write): zero FILETIMEs + TRUE.
+                for p in [a1, a2, a3] {
+                    if okp(p, 8) { *(p as *mut u64) = 0; }
+                }
+                c.gpr.rax = 1;
+                true
+            }
+            ("advapi32.dll", "RegOpenKeyExW") | ("advapi32.dll", "RegOpenKeyExA") => {
+                // No registry: ERROR_FILE_NOT_FOUND, handle out = NULL.
+                let out = a4;
+                if okp(out, 8) { *(out as *mut u64) = 0; }
+                c.gpr.rax = 2;
+                true
+            }
+            ("ole32.dll", "CoInitializeEx") | ("ole32.dll", "CoInitialize") => {
+                c.gpr.rax = 0; // S_OK
+                true
+            }
+            ("ole32.dll", "CoCreateInstance") => {
+                // (rclsid, outer, ctx, riid, ppv): no COM servers; class not
+                // registered + NULL out, instead of garbage RAX/ppv.
+                let ppv = a4;
+                if okp(ppv, 8) { *(ppv as *mut u64) = 0; }
+                c.gpr.rax = 0x8004_0154; // REGDB_E_CLASSNOTREG
+                true
+            }
             ("kernel32.dll", "InitializeCriticalSection") | ("kernel32.dll", "InitializeCriticalSectionAndSpinCount") => {
                 if okp(a0, 8) { *(a0 as *mut u64) = 0; }
                 true
