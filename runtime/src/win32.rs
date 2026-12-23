@@ -1276,6 +1276,19 @@ impl ImportResolver {
                 c.gpr.rax = if ok { 0 } else { 2 }; // errno ENOENT-ish
                 true
             }
+            (dll, "_fsopen") | (dll, "_wfsopen") if dll.starts_with("api-ms-win-crt-") => {
+                // _fsopen(name, mode, shflag): fopen with a sharing flag we
+                // can ignore on the FileTable. Unimplemented it returned 0
+                // and the caller's file read failed into the fastfail path.
+                let wide = func == "_wfsopen";
+                let name = read_cstr(a0, wide);
+                let mode = read_cstr(a1, wide);
+                let (access, disp) = stdio_mode(&mode);
+                let h = if name.is_empty() { crate::fileio::INVALID_HANDLE } else { self.files.create(&name, access, disp) };
+                crate::glog!("[gow.stdio] _fsopen({name:?}, {mode:?}) -> {h:#x} caller_rva=0x{:x}", crate::crashlog::current_rva());
+                c.gpr.rax = if h == crate::fileio::INVALID_HANDLE { 0 } else { h };
+                true
+            }
             (dll, "fclose") if dll.starts_with("api-ms-win-crt-") => {
                 c.gpr.rax = if self.files.close(a0) { 0 } else { u64::MAX };
                 true

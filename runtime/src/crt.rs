@@ -78,6 +78,11 @@ pub unsafe fn call(cpu: *mut GowCpu, func: &str) -> bool {
         // setvbuf(stream, buf, mode, size): the CRT's stdio buffering is a host
         // detail; report success so callers don't take an error path.
         "setvbuf" | "_setvbuf" => 0,
+        "_setmaxstdio" => a0, // returns the new max (or -1); accept it
+        "strerror" => {
+            static MSG: &[u8] = b"error\0";
+            MSG.as_ptr() as u64
+        }
         // --- strings ---
         "strcmp" | "_stricmp" | "_strcmp" => {
             let a = cstr(a0); let b = cstr(a1);
