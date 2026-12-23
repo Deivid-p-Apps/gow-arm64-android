@@ -79,6 +79,8 @@ struct GfxState {
     adapter_obj: u64,
     frames: AtomicU64,
     first_present: AtomicU64,
+    dxgi_device_obj: u64,
+    swap_desc: (u32, u32, u32, u32), // width, height, format, buffer count
 }
 
 /// Build a COM object: a leaked 8-byte allocation whose first qword is
@@ -104,6 +106,7 @@ fn state() -> &'static Mutex<GfxState> {
         let swapchain_obj = make_com_object(make_swapchain());
         let factory_obj = make_com_object(make_dxgi_factory());
         let adapter_obj = make_com_object(make_dxgi_adapter());
+        let dxgi_device_obj = make_com_object(make_dxgi_device());
         Mutex::new(GfxState {
             resource_vt: make_resource_vtable(),
             device_obj,
@@ -113,6 +116,8 @@ fn state() -> &'static Mutex<GfxState> {
             adapter_obj,
             frames: AtomicU64::new(0),
             first_present: AtomicU64::new(0),
+            dxgi_device_obj,
+            swap_desc: (1920, 1080, 28, 2),
         })
     })
 }
@@ -160,7 +165,19 @@ fn make_query_interface() -> u64 {
         }
         if accept {
             if ppv != 0 {
-                *(ppv as *mut u64) = this;
+                // IDXGIDevice1 {77db970f-...}: own object/vtable (slot 12
+                // SetMaximumFrameLatency is not CreateVertexShader).
+                let dxgi_dev1 = riid != 0 && {
+                    let d0 = *(riid as *const u64);
+                    let d1 = *((riid as *const u64).add(1));
+                    (d0, d1) == iid_of(0x77db_970f, 0x6276, 0x48ba,
+                        [0xba, 0x28, 0x07, 0x01, 0x43, 0xb4, 0x39, 0x2c])
+                };
+                *(ppv as *mut u64) = if dxgi_dev1 {
+                    state().lock().unwrap().dxgi_device_obj
+                } else {
+                    this
+                };
             }
             c.gpr.rax = S_OK;
         } else {
@@ -223,6 +240,18 @@ fn is_known_iid(d0: u64, d1: u64) -> bool {
         iid_of(0xbb2c_6faa, 0xb5fb, 0x4082, [0x8e, 0x6b, 0x38, 0x8b, 0x8c, 0xfa, 0x90, 0xe1]);
     const IDXGI_SWAPCHAIN1: (u64, u64) =
         iid_of(0x790a_45d7, 0x0d36, 0x4d7a, [0xaa, 0x04, 0x6a, 0x9d, 0x23, 0xb8, 0x88, 0x6a]);
+    // Queried right after swapchain creation, HRESULT unchecked by the
+    // guest: rejecting leaves NULL it dereferences. IDXGIDevice1 gets its
+    // own object (slot 12 SetMaximumFrameLatency); the rest share the
+    // device/context/adapter vtables, grown large enough below.
+    const IDXGI_DEVICE1: (u64, u64) =
+        iid_of(0x77db_970f, 0x6276, 0x48ba, [0xba, 0x28, 0x07, 0x01, 0x43, 0xb4, 0x39, 0x2c]);
+    const ID3D11_DEVICE_X: (u64, u64) =
+        iid_of(0xa04b_fb29, 0x08ef, 0x43d6, [0xa4, 0x9c, 0xa9, 0xbd, 0xbd, 0xcb, 0xe6, 0x86]);
+    const IDXGI_ADAPTER_X: (u64, u64) =
+        iid_of(0x6459_67a4, 0x1392, 0x4310, [0xa7, 0x98, 0x80, 0x53, 0xce, 0x3e, 0x93, 0xfd]);
+    const ID3D11_CTX_X: (u64, u64) =
+        iid_of(0xb2da_ad8b, 0x03d4, 0x4dbf, [0x95, 0xeb, 0x32, 0xab, 0x4b, 0x63, 0xd0, 0xab]);
     let passed = (d0, d1);
     // Accept the base factory/device/swapchain, the adapter chain and
     // IDXGIFactory6: graphics init (f_993210) QIs Factory6 to enumerate
@@ -243,6 +272,10 @@ fn is_known_iid(d0: u64, d1: u64) -> bool {
         || passed == ID3D11_DEVICE1
         || passed == ID3D11_DEVICE_CTX1
         || passed == IDXGI_SWAPCHAIN1
+        || passed == IDXGI_DEVICE1
+        || passed == ID3D11_DEVICE_X
+        || passed == IDXGI_ADAPTER_X
+        || passed == ID3D11_CTX_X
 }
 
 /// Encode a GUID as the two little-endian qwords a COM caller passes in `riid`.
@@ -370,6 +403,29 @@ pub fn make_dxgi_factory() -> u64 {
         crate::glog!("[gow.vk.native.d3d11] IDXGIFactory::CreateSwapChain -> 0x{sc:x}");
         c.gpr.rax = S_OK;
     });
+    // CreateSwapChainForHwnd(this, device, hwnd, desc, fullscreenDesc,
+    // restrict, ppSwapChain): out is arg 6. This is THE swapchain entry
+    // the engine uses; slot 10 alone left it E_NOTIMPL and init exited.
+    let create_swapchain_hwnd = hostcall::register(|cpu| unsafe {
+        let c = &mut *cpu;
+        let desc = arg(c, 3);
+        let out = arg(c, 6);
+        let (mut w, mut h, mut fmt, mut count) = (1920u32, 1080u32, 28u32, 2u32);
+        if desc != 0 {
+            w = *(desc as *const u32);
+            h = *((desc as *const u32).add(1));
+            fmt = *((desc as *const u32).add(2));
+            count = *((desc as *const u32).add(8));
+        }
+        let sc = {
+            let mut st = state().lock().unwrap();
+            st.swap_desc = (w, h, fmt, count);
+            st.swapchain_obj
+        };
+        store_out(out, sc);
+        crate::glog!("[gow.vk.native.d3d11] CreateSwapChainForHwnd {w}x{h} fmt={fmt} buffers={count} -> 0x{sc:x}");
+        c.gpr.rax = S_OK;
+    });
     hostcall::build_vtable(
         &[
             (0, query),
@@ -379,6 +435,9 @@ pub fn make_dxgi_factory() -> u64 {
             (8, make_window_assoc),
             (SLOT_ENUM_ADAPTERS1, enum_adapters1),
             (10, create_swapchain),
+            (15, create_swapchain_hwnd),
+            (16, create_swapchain_hwnd),
+            (24, create_swapchain_hwnd),
             (SLOT_FACTORY_CHECK_FEATURE, check_feature),
             (SLOT_ENUM_BY_GPU_PREFERENCE, enum_by_index),
         ],
@@ -531,13 +590,45 @@ fn make_create_handler(slot: usize) -> u64 {
 // IDXGISwapChain
 // ---------------------------------------------------------------------------
 
+/// IDXGIDevice1: slot 12 SetMaximumFrameLatency, 11 GetMaximumFrameLatency.
+fn make_dxgi_device() -> u64 {
+    const VT_LEN: usize = 16;
+    let query = make_query_interface();
+    let addref = hostcall::register(|cpu| unsafe { (*cpu).gpr.rax = 1; });
+    let release = hostcall::register(|cpu| unsafe { (*cpu).gpr.rax = 0; });
+    let get_adapter = hostcall::register(|cpu| unsafe {
+        let c = &mut *cpu;
+        let out = arg(c, 1);
+        let ad = state().lock().unwrap().adapter_obj;
+        store_out(out, ad);
+        c.gpr.rax = S_OK;
+    });
+    let set_latency = hostcall::register(|cpu| unsafe {
+        crate::glog!("[gow.vk.native.d3d11] IDXGIDevice1::SetMaximumFrameLatency");
+        (*cpu).gpr.rax = S_OK;
+    });
+    let get_latency = hostcall::register(|cpu| unsafe {
+        let c = &mut *cpu;
+        let out = arg(c, 1);
+        if out != 0 {
+            *(out as *mut u32) = 2;
+        }
+        c.gpr.rax = S_OK;
+    });
+    hostcall::build_vtable(
+        &[(0, query), (1, addref), (2, release), (7, get_adapter),
+          (11, get_latency), (12, set_latency)],
+        VT_LEN,
+    )
+}
+
 fn make_swapchain() -> u64 {
     // 0 QueryInterface,1 AddRef,2 Release, 3 SetPrivateData,4 SetPrivateDataInterface,
     // 5 GetPrivateData,6 GetParent, 7 GetDevice, 8 Present, 9 GetBuffer,
     // 10 SetFullscreenState,11 GetFullscreenState, 12 GetDesc, 13 ResizeBuffers,
     // 14 ResizeTarget, 15 GetContainingOutput, 16 GetFrameStatistics,
     // 17 GetLastPresentCount.
-    const VT_LEN: usize = 18;
+    const VT_LEN: usize = 32; // SwapChain1..4 slots
     let query = make_query_interface();
     let addref = hostcall::register(|cpu| unsafe { (*cpu).gpr.rax = 1; });
     let release = hostcall::register(|cpu| unsafe { (*cpu).gpr.rax = 0; });
@@ -578,6 +669,30 @@ fn make_swapchain() -> u64 {
         let _ = crate::vk_native::bridge::resize(w as u32, h as u32);
         c.gpr.rax = S_OK;
     });
+    let get_desc = hostcall::register(|cpu| unsafe {
+        // GetDesc(this, DXGI_SWAP_CHAIN_DESC*): 0x48 bytes.
+        let c = &mut *cpu;
+        let out = arg(c, 1);
+        let (w, h, fmt, count) = state().lock().unwrap().swap_desc;
+        if out != 0 {
+            std::ptr::write_bytes(out as *mut u8, 0, 0x48);
+            *(out as *mut u32) = w;
+            *((out as *mut u32).add(1)) = h;
+            *((out as *mut u32).add(4)) = fmt;
+            *((out as *mut u32).add(9)) = count;
+            *((out as *mut u32).add(13)) = 1; // Windowed
+        }
+        c.gpr.rax = S_OK;
+    });
+    let fullscreen = hostcall::register(|cpu| unsafe {
+        let c = &mut *cpu;
+        // GetFullscreenState(this, BOOL* out, ppTarget)
+        let out = arg(c, 1);
+        if out != 0 {
+            *(out as *mut u32) = 0;
+        }
+        c.gpr.rax = S_OK;
+    });
     hostcall::build_vtable(
         &[
             (0, query),
@@ -586,7 +701,11 @@ fn make_swapchain() -> u64 {
             (7, get_device),
             (8, present),
             (9, get_buffer),
+            (10, fullscreen),
+            (11, fullscreen),
+            (12, get_desc),
             (13, resize_buffers),
+            (22, present), // Present1
         ],
         VT_LEN,
     )
@@ -695,7 +814,7 @@ fn make_d3d11_context() -> u64 {
     // 52 ClearUnorderedAccessViewFloat,53 ClearDepthStencilView,54 GenerateMips,
     // 55 SetResourceMinLOD,56 GetResourceMinLOD,57 ResolveSubresource,
     // 58 ExecuteCommandList, ...
-    const VT_LEN: usize = 96; // Context1..4 slots past 58
+    const VT_LEN: usize = 114; // through FinishCommandList (113)
     let query = make_query_interface();
     let addref = hostcall::register(|cpu| unsafe { (*cpu).gpr.rax = 1; });
     let release = hostcall::register(|cpu| unsafe { (*cpu).gpr.rax = 0; });
@@ -762,6 +881,10 @@ fn make_d3d11_context() -> u64 {
             (41, draw), (42, draw), (43, ok()),
             (46, ok()), (47, ok()), (48, ok()), (49, ok()),
             (51, ok()), (52, ok()), (53, ok()), (54, ok()), (57, ok()),
+            (109, ok()), // ClearState
+            (110, ok()), // Flush
+            (111, ok()), // GetType
+            (113, ok()), // FinishCommandList
         ],
         VT_LEN,
     )

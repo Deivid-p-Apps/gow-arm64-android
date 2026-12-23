@@ -311,7 +311,14 @@ pub unsafe fn call(cpu: *mut GowCpu, func: &str) -> bool {
             crate::glog!("[gow.crt] _beginthreadex start=0x{a2:x} arg=0x{a3:x} initflag=0x{initflag:x} [arg+0x10]=0x{slot10:x} [arg+0x18]=0x{slot18:x}");
             spawn_guest_thread(cpu, a2, a3, initflag & 0x4 != 0)
         }
-        "_endthreadex" | "_cexit" | "_c_exit" | "exit" | "_exit" => 0,
+        "_endthreadex" | "_cexit" | "_c_exit" => 0,
+        // exit/_exit must not return: a no-op let the guest limp past a
+        // failed init and shut down over never-constructed objects.
+        "exit" | "_exit" | "_Exit" | "quick_exit" => {
+            crate::glog!("[gow.crt] {func}({a0}) caller_rva=0x{:x} -> exiting",
+                crate::crashlog::current_rva());
+            std::process::exit(a0 as i32);
+        }
         "_get_narrow_winmain_command_line" => {
             let s = b"GoW.exe\0";
             let p = crate::win32::host_alloc(s.len());

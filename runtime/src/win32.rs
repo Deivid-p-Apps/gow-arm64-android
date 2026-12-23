@@ -1179,7 +1179,25 @@ impl ImportResolver {
             }
             ("kernel32.dll", "FindFirstFileA") | ("kernel32.dll", "FindFirstFileW") => {
                 let name = read_cstr(a0, func.ends_with('W'));
-                c.gpr.rax = self.files.find_first(&name);
+                let h = self.files.find_first(&name);
+                // FindFirstFile fills the first entry into lpFindFileData (a1);
+                // leaving it uninitialized made the caller loop on garbage.
+                if self.files.find_next(h, a1) == 0 {
+                    c.gpr.rax = u64::MAX; // INVALID_HANDLE_VALUE
+                } else {
+                    c.gpr.rax = h;
+                }
+                true
+            }
+            ("kernel32.dll", "FindFirstFileExA") | ("kernel32.dll", "FindFirstFileExW") => {
+                // (name, infoLevel, lpFindFileData, searchOp, filter, flags)
+                let name = read_cstr(a0, func.ends_with('W'));
+                let h = self.files.find_first(&name);
+                if self.files.find_next(h, a2) == 0 {
+                    c.gpr.rax = u64::MAX;
+                } else {
+                    c.gpr.rax = h;
+                }
                 true
             }
             ("kernel32.dll", "FindNextFileA") | ("kernel32.dll", "FindNextFileW") => {
