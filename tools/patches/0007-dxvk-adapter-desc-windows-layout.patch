@@ -1,0 +1,127 @@
+diff --git a/src/dxgi/dxgi_adapter.cpp b/src/dxgi/dxgi_adapter.cpp
+index 259c782..9a04821 100644
+--- a/src/dxgi/dxgi_adapter.cpp
++++ b/src/dxgi/dxgi_adapter.cpp
+@@ -215,19 +215,28 @@ namespace dxvk {
+   }
+   
+   
++
++  // gow-arm64: guest is a Windows binary (WCHAR=2 bytes); DXVK native
++  // WCHAR=wchar_t is 4 bytes on Linux/Android, so write the desc in the
++  // Windows layout manually. Identity faked as AMD like the native backend:
++  // unknown vendor / 0 MB makes the game discard the adapter.
++  static void writeDescWin(void* dst, const DXGI_ADAPTER_DESC3& d, bool flags) {
++    auto* b = static_cast<unsigned char*>(dst);
++    std::memset(b, 0, flags ? 0x138 : 0x130);
++    const char* name = "Radeon RX 6600";
++    for (int i = 0; name[i]; i++) { b[i*2] = name[i]; }
++    auto u32 = [&](int off, uint32_t v){ std::memcpy(b+off, &v, 4); };
++    auto u64 = [&](int off, uint64_t v){ std::memcpy(b+off, &v, 8); };
++    u32(0x100, 0x1002); u32(0x104, 0x73ff); u32(0x108, 0); u32(0x10c, 0);
++    u64(0x110, 8ull<<30); u64(0x118, 0); u64(0x120, 8ull<<30);
++    std::memcpy(b+0x128, &d.AdapterLuid, 8);
++    if (flags) u32(0x130, 0);
++  }
++
+   HRESULT STDMETHODCALLTYPE DxgiAdapter::GetDesc(DXGI_ADAPTER_DESC* pDesc) {
+     if (pDesc == nullptr)
+       return E_INVALIDARG;
+-
+-    std::memcpy(pDesc->Description, m_desc.Description, sizeof(pDesc->Description));
+-    pDesc->VendorId               = m_desc.VendorId;
+-    pDesc->DeviceId               = m_desc.DeviceId;
+-    pDesc->SubSysId               = m_desc.SubSysId;
+-    pDesc->Revision               = m_desc.Revision;
+-    pDesc->DedicatedVideoMemory   = m_desc.DedicatedVideoMemory;
+-    pDesc->DedicatedSystemMemory  = m_desc.DedicatedSystemMemory;
+-    pDesc->SharedSystemMemory     = m_desc.SharedSystemMemory;
+-    pDesc->AdapterLuid            = m_desc.AdapterLuid;
++    writeDescWin(pDesc, m_desc, false);
+     return S_OK;
+   }
+   
+@@ -235,17 +244,7 @@ namespace dxvk {
+   HRESULT STDMETHODCALLTYPE DxgiAdapter::GetDesc1(DXGI_ADAPTER_DESC1* pDesc) {
+     if (pDesc == nullptr)
+       return E_INVALIDARG;
+-
+-    std::memcpy(pDesc->Description, m_desc.Description, sizeof(pDesc->Description));
+-    pDesc->VendorId               = m_desc.VendorId;
+-    pDesc->DeviceId               = m_desc.DeviceId;
+-    pDesc->SubSysId               = m_desc.SubSysId;
+-    pDesc->Revision               = m_desc.Revision;
+-    pDesc->DedicatedVideoMemory   = m_desc.DedicatedVideoMemory;
+-    pDesc->DedicatedSystemMemory  = m_desc.DedicatedSystemMemory;
+-    pDesc->SharedSystemMemory     = m_desc.SharedSystemMemory;
+-    pDesc->AdapterLuid            = m_desc.AdapterLuid;
+-    pDesc->Flags                  = m_desc.Flags;
++    writeDescWin(pDesc, m_desc, true);
+     return S_OK;
+   }
+   
+diff --git a/src/dxvk/dxvk_device_info.cpp b/src/dxvk/dxvk_device_info.cpp
+index 63d89d9..3fa2bd0 100644
+--- a/src/dxvk/dxvk_device_info.cpp
++++ b/src/dxvk/dxvk_device_info.cpp
+@@ -10,6 +10,14 @@
+ 
+ namespace dxvk {
+ 
++  /* GOW/Adreno: mark DXVK feature/extension requirements as *optional* so the
++   * adapter is created even when the Android loader reports a 1.2/1.3 feature
++   * (e.g. storageBuffer8BitAccess) as unsupported. Mirrors DXVK-Sarek for
++   * mobile GPUs: a missing feature is a rendering glitch, not a boot failure. */
++#ifndef GOW_RELAX
++#define GOW_RELAX(require) (false)
++#endif
++
+   #define CORE_VERSIONS                            \
+     HANDLE_CORE(vk11);                             \
+     HANDLE_CORE(vk12);                             \
+@@ -744,7 +752,7 @@ namespace dxvk {
+ 
+ 
+   std::optional<std::string> DxvkDeviceCapabilities::checkDeviceCompatibility() {
+-    if (m_properties.core.properties.apiVersion < DxvkVulkanApiVersion) {
++    if (m_properties.core.properties.apiVersion < VK_API_VERSION_1_1) {
+       return str::format("Device does not support Vulkan ",
+         VK_API_VERSION_MAJOR(DxvkVulkanApiVersion), ".",
+         VK_API_VERSION_MINOR(DxvkVulkanApiVersion));
+@@ -764,7 +772,8 @@ namespace dxvk {
+       }
+     }
+ 
+-    if (!m_featuresEnabled.extDescriptorHeap.descriptorHeap && m_properties.core.properties.limits.maxPushConstantsSize < MaxTotalPushDataSize)
++    /* GOW: relaxed for Adreno/Turnip (maxPushConstantsSize can be 128). */
++    if (false && !m_featuresEnabled.extDescriptorHeap.descriptorHeap && m_properties.core.properties.limits.maxPushConstantsSize < MaxTotalPushDataSize)
+       return str::format("Device does not support ", MaxTotalPushDataSize, " of push data");
+ 
+     return std::nullopt;
+@@ -804,7 +813,7 @@ namespace dxvk {
+       FeatureEntry { nullptr, nullptr,                    \
+         &m_featuresSupported.version.name,                \
+         &m_featuresEnabled.version.name,                  \
+-        require, #name }
++        GOW_RELAX(require), #name }
+ 
+     #define ENABLE_EXT(ext, require)                      \
+       FeatureEntry {                                      \
+@@ -812,7 +821,7 @@ namespace dxvk {
+         &m_extensionsEnabled.ext,                         \
+         &m_featuresSupported.ext,                         \
+         &m_featuresEnabled.ext,                           \
+-        require, #ext }
++        GOW_RELAX(require), #ext }
+ 
+     #define ENABLE_EXT_FEATURE(ext, name, require)        \
+       FeatureEntry {                                      \
+@@ -820,7 +829,7 @@ namespace dxvk {
+         &m_extensionsEnabled.ext,                         \
+         &m_featuresSupported.ext.name,                    \
+         &m_featuresEnabled.ext.name,                      \
+-        require, #name }
++        GOW_RELAX(require), #name }
+ 
+     return {{
+       ENABLE_FEATURE(core.features, depthBiasClamp, true),

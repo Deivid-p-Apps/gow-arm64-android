@@ -35,11 +35,13 @@ fi
 
 # Relax DXVK's device-feature requirements for Adreno/Turnip (same patch the
 # Android build uses). Idempotent.
-P="$ROOT/tools/patches/0006-dxvk-relax-required-features-for-adreno.patch"
-if git -C "$SRC" apply --check "$P" 2>/dev/null; then
-  git -C "$SRC" apply "$P"
-  echo "applied $(basename "$P")"
-fi
+for P in "$ROOT/tools/patches/0006-dxvk-relax-required-features-for-adreno.patch" \
+         "$ROOT/tools/patches/0007-dxvk-adapter-desc-windows-layout.patch"; do
+  if git -C "$SRC" apply --check "$P" 2>/dev/null; then
+    git -C "$SRC" apply "$P"
+    echo "applied $(basename "$P")"
+  fi
+done
 
 if [ ! -f "$BUILD/build.ninja" ]; then
   meson setup "$BUILD" "$SRC" \
@@ -49,8 +51,9 @@ if [ ! -f "$BUILD/build.ninja" ]; then
     -Denable_d3d11=true -Denable_dxgi=true
 fi
 
-ninja -C "$BUILD" -j"$JOBS" \
-  src/d3d11/libdxvk_d3d11.so src/dxgi/libdxvk_dxgi.so
+# Plain ninja: the .so target names carry a version suffix on some hosts
+# (libdxvk_d3d11.so.0.30101), so naming them fails there.
+ninja -C "$BUILD" -j"$JOBS"
 
 DIST="${GOW_DXVK_DIR:-/storage/emulated/0/god/dxvk-host}"
 mkdir -p "$DIST"
