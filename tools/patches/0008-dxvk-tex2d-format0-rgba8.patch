@@ -1,0 +1,19 @@
+diff --git a/src/d3d11/d3d11_device.cpp b/src/d3d11/d3d11_device.cpp
+index 97df7a0..ac85a1a 100644
+--- a/src/d3d11/d3d11_device.cpp
++++ b/src/d3d11/d3d11_device.cpp
+@@ -179,6 +179,14 @@ namespace dxvk {
+     desc.MipLevels      = pDesc->MipLevels;
+     desc.ArraySize      = pDesc->ArraySize;
+     desc.Format         = pDesc->Format;
++    if (desc.Format == DXGI_FORMAT_UNKNOWN) {
++      static int n = 0;
++      if (n++ < 20)
++        Logger::err(str::format("gow: tex2d fmt0 ", desc.Width, "x", desc.Height,
++          " pitch=", pInitialData ? pInitialData->SysMemPitch : 0,
++          " slice=", pInitialData ? pInitialData->SysMemSlicePitch : 0));
++      desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
++    }
+     desc.SampleDesc     = pDesc->SampleDesc;
+     desc.Usage          = pDesc->Usage;
+     desc.BindFlags      = pDesc->BindFlags;

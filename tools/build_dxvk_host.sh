@@ -36,7 +36,8 @@ fi
 # Relax DXVK's device-feature requirements for Adreno/Turnip (same patch the
 # Android build uses). Idempotent.
 for P in "$ROOT/tools/patches/0006-dxvk-relax-required-features-for-adreno.patch" \
-         "$ROOT/tools/patches/0007-dxvk-adapter-desc-windows-layout.patch"; do
+         "$ROOT/tools/patches/0007-dxvk-adapter-desc-windows-layout.patch" \
+         "$ROOT/tools/patches/0008-dxvk-tex2d-format0-rgba8.patch"; do
   if git -C "$SRC" apply --check "$P" 2>/dev/null; then
     git -C "$SRC" apply "$P"
     echo "applied $(basename "$P")"
