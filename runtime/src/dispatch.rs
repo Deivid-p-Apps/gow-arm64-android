@@ -758,6 +758,11 @@ pub unsafe extern "C" fn gow_load(cpu: *mut GowCpu, addr: u64, size: u32) -> u64
 
 #[no_mangle]
 pub unsafe extern "C" fn gow_store(cpu: *mut GowCpu, addr: u64, v: u64, size: u32) {
+    if addr == 0x14242e268 && std::env::var_os("GOW_SPAWNTRACE").is_some() {
+        let c = &*cpu;
+        crate::glog!("[gow.watch] store [0x14242e268]=0x{v:x} size={size} rip_rva=0x{:x} trace={}",
+            c.rip.wrapping_sub(c.image_base), format_trace(c));
+    }
     {
         let t = (*cpu).teb;
         if t != 0 && addr >= t + 0x50 && addr < t + 0x68 {
@@ -1446,13 +1451,24 @@ pub unsafe extern "C" fn gow_trace_enter(cpu: *mut GowCpu, rva: u32) {
             c.gpr.rcx, c.gpr.rdx, c.gpr.r8, c.gpr.r9,
             rd(t), rd(t+8), rd(t+16), rd(t+24), rd(t+32), rd(t+40), format_trace(c));
     }
+    if (rva == 0x60dd80 || rva == 0x4f1e90 || rva == 0xbb8f90 || rva == 0xbb9280 || rva == 0xc1e5d0 || rva == 0xbc27b0 || rva == 0xbc24d4)
+        && std::env::var_os("GOW_SPAWNTRACE").is_some()
+    {
+        static SN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        if SN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 200 {
+            let ra = if plausible_mem(c.gpr.rsp, 8) { *(c.gpr.rsp as *const u64) } else { 0 };
+            crate::glog!("[gow.spawn] f_{rva:x} rcx=0x{:x} rdx=0x{:x} r8=0x{:x} r9=0x{:x} rbx=0x{:x} rdi=0x{:x} rsi=0x{:x} r12=0x{:x} r13=0x{:x} r14=0x{:x} r15=0x{:x} ra=0x{:x} trace={}",
+                c.gpr.rcx, c.gpr.rdx, c.gpr.r8, c.gpr.r9, c.gpr.rbx, c.gpr.rdi, c.gpr.rsi,
+                c.gpr.r12, c.gpr.r13, c.gpr.r14, c.gpr.r15,
+                ra.wrapping_sub(c.image_base), format_trace(c));
+        }
+    }
     if rva == 0x3eb970 && std::env::var_os("GOW_COOKIETRACE").is_some() {
         // __security_check_cookie(rcx): log only failures with caller RA.
         let cookie = if plausible_mem(0x14105a208, 8) { *(0x14105a208 as *const u64) } else { 0 };
         if c.gpr.rcx != cookie {
             let ra = if plausible_mem(c.gpr.rsp, 8) { *(c.gpr.rsp as *const u64) } else { 0 };
-            crate::glog!("[gow.cookie] FAIL rcx=0x{:x} cookie=0x{cookie:x} ra=0x{:x} rsp=0x{:x} trace={}",
-                c.gpr.rcx, ra.wrapping_sub(c.image_base), c.gpr.rsp, format_trace(c));
+            crate::glog!("[gow.cookie] FAIL rcx=0x{:x} ra=0x{ra:x} rsp=0x{:x} trace={}", c.gpr.rcx, c.gpr.rsp, format_trace(c));
         }
     }
     if (rva == 0x40bf10 || rva == 0x40bbe0 || rva == 0x40b640 || rva == 0x40b480 || rva == 0x4afb50 || rva == 0x9a8e90 || rva == 0x4ae0d0)
