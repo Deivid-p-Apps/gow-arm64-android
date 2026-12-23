@@ -41,6 +41,18 @@ pub const MAX_FEATURE_LEVEL: u32 = 0xb100;
 /// supported, so creation must fail with DXGI_ERROR_UNSUPPORTED.
 pub const SLOT_ENUM_ADAPTERS: usize = 7;
 pub const SLOT_ADAPTER_GET_DESC1: usize = 10;
+pub const SLOT_ADAPTER_GET_PARENT: usize = 6;
+/// Vendor reported to the guest. The engine's vendor table only knows
+/// NVIDIA/AMD/Intel; an unknown id (Qualcomm 0x5143) takes a path that
+/// loses the memory-arena size and breaks every later allocation, so the
+/// native backend presents as AMD (type 1 is the only vendor both of the
+/// engine's selection paths accept unconditionally; the Vulkan device underneath is
+/// still the real Adreno/Turnip or llvmpipe).
+pub const ADAPTER_VENDOR_ID: u32 = 0x1002;
+/// sizeof(DXGI_ADAPTER_DESC1). Writing past it stomps guest stack locals.
+pub const ADAPTER_DESC_SIZE: usize = 0x138;
+/// sizeof(DXGI_ADAPTER_DESC) for slot 8 GetDesc (no Flags field).
+pub const ADAPTER_DESC0_SIZE: usize = 0x130;
 pub const SLOT_ENUM_ADAPTERS1: usize = 12;
 pub const SLOT_FACTORY_CHECK_FEATURE: usize = 28;
 pub const SLOT_ENUM_BY_GPU_PREFERENCE: usize = 29;
@@ -303,8 +315,9 @@ pub fn make_dxgi_factory() -> u64 {
     // optional caps here; a NOT_FOUND or garbage read made its VRAM math wrong).
     let check_feature = hostcall::register(|cpu| unsafe {
         let c = &mut *cpu;
-        let out = arg(c, 3);
-        let size = arg(c, 1);
+        // CheckFeatureSupport(this, Feature, pData, DataSize)
+        let out = arg(c, 2);
+        let size = arg(c, 3);
         if out != 0 {
             std::ptr::write_bytes(out as *mut u8, 0, (size as usize).min(0x100));
         }
@@ -379,23 +392,23 @@ fn make_dxgi_adapter() -> u64 {
         let c = &mut *cpu;
         if arg(c, 1) == 0 { c.gpr.rax = S_OK; } else { c.gpr.rax = DXGI_ERROR_NOT_FOUND; }
     });
-    let get_desc = hostcall::register(|cpu| unsafe {
+    let make_get_desc = |desc_size: usize| hostcall::register(move |cpu| unsafe {
         let c = &mut *cpu;
         let out = arg(c, 1);
         crate::glog!("[gow.vk.native.d3d11] IDXGIAdapter::GetDesc out=0x{out:x}");
-        // DXGI_ADAPTER_DESC1 (0x200 bytes): Description[128] UTF-16 @0,
+        // DXGI_ADAPTER_DESC1 (0x138 bytes): Description[128] UTF-16 @0,
         // VendorId@0x100, DeviceId@0x104, SubSysId@0x108, Revision@0x10c,
         // DedicatedVideoMemory@0x110, DedicatedSystemMemory@0x118,
         // SharedSystemMemory@0x120, AdapterLuid@0x128, Flags@0x130.
         if out != 0 {
             let b = out as *mut u8;
-            std::ptr::write_bytes(b, 0, 0x200);
-            let name: Vec<u16> = "Turnip Adreno (TM) 660".encode_utf16().collect();
+            std::ptr::write_bytes(b, 0, desc_size);
+            let name: Vec<u16> = "AMD Radeon RX 6600".encode_utf16().collect();
             for (i, w) in name.iter().enumerate().take(127) {
                 *((b.add(i * 2)) as *mut u16) = *w;
             }
-            *((b.add(0x100)) as *mut u32) = 0x5143;            // VendorId (Qualcomm)
-            *((b.add(0x104)) as *mut u32) = 0x0605_0002;       // DeviceId (Adreno 660)
+            *((b.add(0x100)) as *mut u32) = ADAPTER_VENDOR_ID;  // VendorId (see const)
+            *((b.add(0x104)) as *mut u32) = 0x73ff;            // DeviceId (RX 6600)
             // Small, truthful device-local size. The engine derives its VRAM
             // pool from this then builds a free-list over the pooled block; an
             // over-large value made the list span past what a single allocation
@@ -406,7 +419,23 @@ fn make_dxgi_adapter() -> u64 {
         }
         c.gpr.rax = S_OK;
     });
-    let check_support = hostcall::register(|cpu| unsafe { (*cpu).gpr.rax = S_OK; });
+    let get_desc = make_get_desc(ADAPTER_DESC0_SIZE);
+    let get_desc1 = make_get_desc(ADAPTER_DESC_SIZE);
+    let get_parent = hostcall::register(|cpu| unsafe {
+        let c = &mut *cpu;
+        // IDXGIObject::GetParent(this, riid, ppParent): hand back the factory.
+        let out = arg(c, 2);
+        let factory = state().lock().unwrap().factory_obj;
+        store_out(out, factory);
+        c.gpr.rax = S_OK;
+    });
+    let check_support = hostcall::register(|cpu| unsafe {
+        let c = &mut *cpu;
+        // CheckInterfaceSupport(this, riid, pUMDVersion): version 0 + S_OK.
+        let out = arg(c, 2);
+        if out != 0 { *(out as *mut u64) = 0; }
+        c.gpr.rax = S_OK;
+    });
     // Later adapter slots (IDXGIAdapter2/3 GetDesc1/GetDesc3, QueryVideoMemoryInfo):
     // the engine's GPU scan touches them. Zero the out buffer and answer S_OK so
     // it never reads uninitialized fields, but never a null vtable slot.
@@ -419,9 +448,9 @@ fn make_dxgi_adapter() -> u64 {
         c.gpr.rax = S_OK;
     });
     hostcall::build_vtable(
-        &[(0, query), (1, addref), (2, release), (7, enum_outputs), (8, get_desc),
-          (9, check_support), (SLOT_ADAPTER_GET_DESC1, get_desc), (11, get_desc),
-          (12, get_desc), (13, adapter_extra), (14, adapter_extra), (15, adapter_extra)],
+        &[(0, query), (1, addref), (2, release), (SLOT_ADAPTER_GET_PARENT, get_parent), (7, enum_outputs), (8, get_desc),
+          (9, check_support), (SLOT_ADAPTER_GET_DESC1, get_desc1), (11, get_desc1),
+          (12, get_desc1), (13, adapter_extra), (14, adapter_extra), (15, adapter_extra)],
         VT_LEN,
     )
 }
@@ -767,6 +796,26 @@ mod tests {
         assert_eq!(choose_feature_level(&[0xc000]), None);
         // NULL pFeatureLevels: D3D11 default list tops out at 11_0.
         assert_eq!(choose_feature_level(&[]), Some(0xb000));
+    }
+
+    #[test]
+    fn adapter_desc_reports_engine_known_vendor() {
+        // The engine's vendor table (f_9988e0) only knows NVIDIA/AMD/Intel;
+        // an unknown VendorId takes a path in f_40a610 that clobbers the
+        // arena-size registers, VirtualAlloc(size=0) fails, and every later
+        // allocation returns a low offset into a null arena.
+        assert!(matches!(super::ADAPTER_VENDOR_ID, 0x10de | 0x1002 | 0x1022 | 0x8086));
+        // DXGI_ADAPTER_DESC1 is 0x138 bytes; writing more stomps the
+        // caller's stack locals (adapter array sits right after the desc).
+        assert_eq!(super::ADAPTER_DESC_SIZE, 0x138);
+        // Slot 8 is IDXGIAdapter::GetDesc (DXGI_ADAPTER_DESC, 0x130, no
+        // Flags); the guest places its adapter array immediately after that
+        // buffer, so writing the DESC1 size there zeroes array[0].
+        assert_eq!(super::ADAPTER_DESC0_SIZE, 0x130);
+        // IDXGIObject::GetParent is slot 6 on the adapter; the engine asks
+        // for the factory and calls CheckFeatureSupport on it. Leaving slot
+        // 6 unimplemented gave it a null parent to call through.
+        assert_eq!(super::SLOT_ADAPTER_GET_PARENT, 6);
     }
 
     #[test]

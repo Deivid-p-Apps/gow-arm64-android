@@ -2115,8 +2115,8 @@ fn start_sampler(cpu: *mut GowCpu) {
             let c = unsafe { &*cpu };
             if c.rip != 0 {
                 crate::glog!(
-                    "[gow.sample] rva=0x{:x} rsp=0x{:x} rbp=0x{:x} calls_missed={} unimpl={} rss={}MiB",
-                    c.rip.wrapping_sub(c.image_base), c.gpr.rsp, c.gpr.rbp,
+                    "[gow.sample] rva=0x{:x} rsp=0x{:x} rbp=0x{:x} rcx=0x{:x} rdx=0x{:x} rsi=0x{:x} rdi=0x{:x} r8=0x{:x} rax=0x{:x} calls_missed={} unimpl={} rss={}MiB",
+                    c.rip.wrapping_sub(c.image_base), c.gpr.rsp, c.gpr.rbp, c.gpr.rcx, c.gpr.rdx, c.gpr.rsi, c.gpr.rdi, c.gpr.r8, c.gpr.rax,
                     c.missing_indirect_calls, c.unimpl_hits,
                     rss_kb() / 1024
                 );

@@ -165,7 +165,7 @@ impl ImportResolver {
                     p = host_alloc_pages(a1 as usize);
                 }
                 if std::env::var_os("GOW_MEMTRACE").is_some() || (p.is_null() && a1 >= (1024 * 1024)) {
-                    crate::glog!("[gow.heap] VirtualAlloc(base=0x{a0:x}, size=0x{a1:x}, type=0x{a2:x}) -> 0x{:x}", p as u64);
+                    crate::glog!("[gow.heap] VirtualAlloc(base=0x{a0:x}, size=0x{a1:x}, type=0x{a2:x}) -> 0x{:x} rva=0x{:x}", p as u64, crate::crashlog::current_rva());
                 }
                 c.gpr.rax = p as u64;
                 true

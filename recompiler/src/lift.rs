@@ -192,6 +192,49 @@ fn op_width(insn: &Instruction, idx: u32) -> u32 {
     }
 }
 
+/// Body end for a function with no `.pdata` entry, found by decoding:
+/// scan instructions from `cur`, tracking the furthest in-range branch
+/// target, and stop at the first terminator (ret/jmp/int3 padding) at or
+/// past every target. The next discovered entry is NOT a bound: discovery
+/// can seed a bogus entry inside an instruction (0x9ab00a inside the `ja`
+/// at 0x9ab006), and truncating there misdecoded the branch bytes as
+/// `xchg ebp,ebx`, clobbering the caller's frame pointer. Extending to
+/// the next `.pdata` start instead duplicated whole regions (214 -> 1394
+/// shards), hence the decode.
+fn leaf_end(pe: &PeImage, cur: u32, next_entry: u32, cap: u32) -> u32 {
+    let cap = cap.min(cur + 0x10000);
+    let off = match PeImage::rva_to_off(&pe.sections, cur) { Some(o) => o, None => return cur + 1 };
+    if cap <= cur || pe.bytes.len() < off + (cap - cur) as usize { return cur + 1; }
+    let code = &pe.bytes[off..off + (cap - cur) as usize];
+    let mut dec = Decoder::with_ip(64, code, pe.image_base + cur as u64, DecoderOptions::NONE);
+    let mut insn = Instruction::default();
+    let mut max_target = cur;
+    while dec.can_decode() {
+        dec.decode_out(&mut insn);
+        if insn.is_invalid() { break; }
+        let ip = (insn.ip() - pe.image_base) as u32;
+        let end = ip + insn.len() as u32;
+        if insn.op0_kind() == OpKind::NearBranch64 && is_jcc(insn.mnemonic()) {
+            let t = insn.near_branch64().wrapping_sub(pe.image_base);
+            if t < 0xffff_ffff && (t as u32) > max_target && (t as u32) < cap {
+                max_target = t as u32;
+            }
+        }
+        // Old behaviour when the next entry is a real boundary: stop there.
+        // Only a bogus interior entry (never a boundary) needs extension.
+        if ip == next_entry {
+            return next_entry;
+        }
+        use iced_x86::Mnemonic as Mn;
+        let term = matches!(insn.mnemonic(),
+            Mn::Ret | Mn::Retf | Mn::Jmp | Mn::Int3 | Mn::Iretd | Mn::Iretq | Mn::Iret);
+        if term && end > max_target && end > next_entry {
+            return end;
+        }
+    }
+    cap
+}
+
 fn cc_const(cc: ConditionCode) -> u32 {
     // iced's ConditionCode is O=1..G=16; gow_test_cc expects O=0..G=15.
     let v = cc as u32;
@@ -439,7 +482,10 @@ pub fn lift(pe: &PeImage, out_dir: &std::path::Path) -> Result<LiftOutput> {
         loop {
             let pd_end = pdata_end_of(cur);
             let next = entries.range((cur + 1)..).next().copied().unwrap_or(text_end);
-            let bound = match pd_end { Some(e) => e.max(next), None => next };
+            let bound = match pd_end {
+                Some(e) => e.max(next),
+                None => leaf_end(pe, cur, next, text_end.min(next + 0x800))
+            };
             let bound = bound.min(text_end).max(cur + 1);
             // Follow a genuine fall-through into the next contiguous chunk.
             if hops < 64 && chunk_continues(cur) {
@@ -1617,5 +1663,32 @@ mod tests {
         assert_eq!(cc_const(ConditionCode::l), 12);  // JL
         assert_eq!(cc_const(ConditionCode::ge), 13); // JGE
         assert_eq!(cc_const(ConditionCode::g), 15);  // JG
+    }
+
+    #[test]
+    fn leaf_end_decodes_past_bogus_interior_entry() {
+        // Bytes of f_9ab000: movzx eax,cl; cmp eax,0x27; ja +0xeb; lea rdx,[rip];
+        // ret. A bogus entry at +0xa (inside the ja) must not truncate: the
+        // end is past the ja target's ret, at minimum past the lea+ret.
+        let mut pe = PeImage {
+            bytes: Vec::new(), image_base: 0x140000000, entry_rva: 0x1000,
+            section_alignment: 0x1000, size_of_image: 0x2000,
+            sections: vec![crate::pe::Section {
+                name: ".text".into(), virtual_address: 0x1000, virtual_size: 0x1000,
+                raw_offset: 0, raw_size: 0x1000, characteristics: 0x60000020,
+            }],
+            imports: Vec::new(), exports: Vec::new(), pdata_functions: Vec::new(),
+            tls_callback_va: 0, load_config_rva: 0,
+        };
+        let mut bytes = vec![0xccu8; 0x1000];
+        bytes[0..16].copy_from_slice(&[
+            0x0f, 0xb6, 0xc1,             // movzx eax,cl
+            0x83, 0xf8, 0x27,             // cmp eax,0x27
+            0x0f, 0x87, 0x02, 0, 0, 0,    // ja +2 (to 0x1010)
+            0x48, 0x8d, 0x15, 0,         // lea rdx,[rip+...] (7 bytes)
+        ]);
+        bytes[16..19].copy_from_slice(&[0, 0, 0xc3]); // lea tail + ret at 0x1012
+        pe.bytes = bytes;
+        assert_eq!(leaf_end(&pe, 0x1000, 0x100a, 0x2000), 0x1014);
     }
 }
