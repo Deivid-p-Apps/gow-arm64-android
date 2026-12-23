@@ -1958,11 +1958,18 @@ pub unsafe extern "C" fn gow_imul64(cpu: *mut GowCpu, a: u64, b: u64, size_bits:
 #[no_mangle]
 pub unsafe extern "C" fn gow_mul_rax_rdx(cpu: *mut GowCpu, b: u64, size_bits: u32) {
     let c = &mut *cpu;
-    let a = c.gpr.rax;
-    let p = (a as u128) * (b as u128);
-    c.gpr.rax = p as u64;
-    c.gpr.rdx = (p >> 64) as u64;
-    let _ = size_bits;
+    let bits = size_bits.clamp(8, 64);
+    let mask = if bits == 64 { u64::MAX } else { (1u64 << bits) - 1 };
+    let p = ((c.gpr.rax & mask) as u128) * ((b & mask) as u128);
+    if bits == 8 {
+        c.gpr.rax = (c.gpr.rax & !0xffff) | ((p as u64) & 0xffff);
+    } else {
+        // 32-bit form writes EDX:EAX and zeroes the upper halves.
+        c.gpr.rax = (p as u64) & mask;
+        c.gpr.rdx = ((p >> bits) as u64) & mask;
+    }
+    c.flags &= !(CF | OF);
+    if c.gpr.rdx != 0 && bits != 8 || bits == 8 && (p >> 8) != 0 { c.flags |= CF | OF; }
 }
 
 /// One-operand IMUL: RDX:RAX = RAX * operand (signed). The lifter used to
@@ -1979,8 +1986,13 @@ pub unsafe extern "C" fn gow_imul_rax_rdx(cpu: *mut GowCpu, b: u64, size_bits: u
     if bits == 8 {
         c.gpr.rax = (c.gpr.rax & !0xffff) | ((p as u64) & 0xffff);
     } else {
-        c.gpr.rax = p as u64;
-        c.gpr.rdx = (p >> 64) as u64;
+        // 32-bit form: EDX:EAX = product, upper halves zeroed. Writing the
+        // full sign-extended i128 into RAX/RDX broke MSVC magic-number
+        // modulo ((ctx+1) % 20 in f_b33f50 read EDX as garbage, ctx
+        // became 20, queue index out of range, main spun in the queue).
+        let mask = if bits == 64 { u64::MAX } else { (1u64 << bits) - 1 };
+        c.gpr.rax = (p as u64) & mask;
+        c.gpr.rdx = ((p >> bits) as u64) & mask;
     }
     c.flags &= !(CF | OF);
     let lo = sext(p as u64);
@@ -1990,21 +2002,42 @@ pub unsafe extern "C" fn gow_imul_rax_rdx(cpu: *mut GowCpu, b: u64, size_bits: u
 #[no_mangle]
 pub unsafe extern "C" fn gow_div_rax_rdx(cpu: *mut GowCpu, b: u64, size_bits: u32, signed_: u32) {
     let c = &mut *cpu;
+    let bits = size_bits.clamp(8, 64);
+    let mask = if bits == 64 { u64::MAX } else { (1u64 << bits) - 1 };
+    if bits == 8 {
+        let num = (c.gpr.rax & 0xffff) as i64;
+        if signed_ != 0 {
+            let d = b as i8 as i64;
+            if d != 0 {
+                let q = num as i16 as i64 / d;
+                let r = num as i16 as i64 % d;
+                c.gpr.rax = (c.gpr.rax & !0xffff) | ((q as u64 & 0xff) | ((r as u64 & 0xff) << 8));
+            }
+        } else if (b & 0xff) != 0 {
+            let d = (b & 0xff) as i64;
+            c.gpr.rax = (c.gpr.rax & !0xffff) | (((num / d) as u64 & 0xff) | (((num % d) as u64 & 0xff) << 8));
+        }
+        return;
+    }
     if signed_ != 0 {
-        let num = ((c.gpr.rdx as i128) << 64) | c.gpr.rax as i128;
-        let d = b as i64 as i128;
+        let sext = |v: u64| -> i128 {
+            if bits == 64 { v as i64 as i128 }
+            else { (((v << (64 - bits)) as i64) >> (64 - bits)) as i128 }
+        };
+        let num = (sext(c.gpr.rdx) << bits) | ((c.gpr.rax & mask) as i128);
+        let d = sext(b);
         if d != 0 {
-            c.gpr.rax = (num / d) as u64;
-            c.gpr.rdx = (num % d) as u64;
+            c.gpr.rax = ((num / d) as u64) & mask;
+            c.gpr.rdx = ((num % d) as u64) & mask;
         } else { c.gpr.rax = 0; c.gpr.rdx = 0; }
     } else {
-        let num = ((c.gpr.rdx as u128) << 64) | c.gpr.rax as u128;
-        if b != 0 {
-            c.gpr.rax = (num / b as u128) as u64;
-            c.gpr.rdx = (num % b as u128) as u64;
+        let num = (((c.gpr.rdx & mask) as u128) << bits) | (c.gpr.rax & mask) as u128;
+        let d = (b & mask) as u128;
+        if d != 0 {
+            c.gpr.rax = ((num / d) as u64) & mask;
+            c.gpr.rdx = ((num % d) as u64) & mask;
         } else { c.gpr.rax = 0; c.gpr.rdx = 0; }
     }
-    let _ = size_bits;
 }
 
 #[no_mangle]
