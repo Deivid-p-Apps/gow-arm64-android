@@ -990,6 +990,20 @@ impl ImportResolver {
                 true
             }
             ("kernel32.dll", "SetEvent") | ("kernel32.dll", "ResetEvent") => { self.sync.set_event(a0, func == "SetEvent"); c.gpr.rax = 1; true }
+            ("kernel32.dll", "CreateWaitableTimerA") | ("kernel32.dll", "CreateWaitableTimerW")
+            | ("kernel32.dll", "CreateWaitableTimerExA") | ("kernel32.dll", "CreateWaitableTimerExW") => {
+                c.gpr.rax = self.sync.create_waitable_timer();
+                true
+            }
+            ("kernel32.dll", "SetWaitableTimer") | ("kernel32.dll", "SetWaitableTimerEx") => {
+                // (hTimer, *pDueTime i64 100ns, lPeriod ms, ...): negative
+                // due = relative. Guest poll uses small negative values.
+                let due = if a1 != 0 && okp(a1, 8) { *(a1 as *const i64) } else { 0 };
+                let delay_ms = if due < 0 { ((-due) / 10_000).max(1) as u64 } else { 1 };
+                c.gpr.rax = self.sync.set_waitable_timer(a0, delay_ms.min(60_000), a2 as u32 as u64) as u64;
+                true
+            }
+            ("kernel32.dll", "CancelWaitableTimer") => { c.gpr.rax = 1; true }
             ("kernel32.dll", "ReleaseMutex") => { self.sync.release_mutex(a0); c.gpr.rax = 1; true }
             ("kernel32.dll", "CreateThread") => {
                 // CreateThread(attr, stack_size, start_address, parameter, flags, out):

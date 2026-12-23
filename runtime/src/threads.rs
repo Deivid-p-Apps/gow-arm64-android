@@ -299,6 +299,27 @@ impl SyncObjects {
         }
         false
     }
+    /// Waitable timer = event signalled after a delay. Was unimplemented:
+    /// rax residual became the "handle", Wait returned timeout instantly,
+    /// and the Async FileIO poll busy-spun millions of cmpxchg/s.
+    pub fn create_waitable_timer(&self) -> u64 { self.create_event(false) }
+    pub fn set_waitable_timer(&self, handle: u64, delay_ms: u64, period_ms: u64) -> bool {
+        let event = self.events.lock().unwrap().get(&handle).cloned();
+        let Some(e) = event else { return false };
+        std::thread::spawn(move || loop {
+            std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+            {
+                let (lock, cv) = &*e;
+                *lock.lock().unwrap() = true;
+                cv.notify_all();
+            }
+            if period_ms == 0 { break; }
+            std::thread::sleep(std::time::Duration::from_millis(period_ms));
+            let (lock, _) = &*e;
+            *lock.lock().unwrap() = false;
+        });
+        true
+    }
     pub fn set_event(&self, handle: u64, signalled: bool) {
         let event = self.events.lock().unwrap().get(&handle).cloned();
         if let Some(e) = event {

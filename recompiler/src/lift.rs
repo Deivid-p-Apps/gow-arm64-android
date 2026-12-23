@@ -359,11 +359,18 @@ pub fn lift(pe: &PeImage, out_dir: &std::path::Path) -> Result<LiftOutput> {
                             // miss, the worker died and every file read failed,
                             // ending in the game's 0xC0000409 fastfail. Seed the
                             // target as an entry; it is an exact boundary.
-                            let ip = (insn.ip().wrapping_sub(pe.image_base)) as u32;
-                            let idx = pd.partition_point(|&(s, _)| s <= t);
-                            let same_chunk = idx > 0 && pd[idx - 1].0 <= ip && ip < pd[idx - 1].1
-                                && t < pd[idx - 1].1;
-                            if !same_chunk && t >= tva && t < tend && entries.insert(t) { added += 1; }
+                            // Seed EVERY jcc target, same chunk or not: the
+                            // same-chunk exemption assumed `goto L_` inlining,
+                            // but execution can enter a separate chunk (split
+                            // by an earlier cross-chunk branch) whose emitted
+                            // range does not contain the target. Spline builder
+                            // f_658ca0: chunk f_6597f3 `jl 0x6592b0` became
+                            // trampoline+return, aborting the guest function
+                            // mid-loop and returning rax=1 as the spline ptr,
+                            // spinning the LUT generator forever. Main bodies
+                            // still prefer inline goto; entries only add
+                            // tail-call targets for chunks.
+                            if t >= tva && t < tend && entries.insert(t) { added += 1; }
                         }
                     }
                     // Address-taken functions: `lea reg, [rip+disp]` materialises a
