@@ -544,17 +544,23 @@ impl AudioEngine {
     }
 
     /// `IXAudio2::CreateMasteringVoice` — creates the one device (master)
-    /// voice and opens the AAudio stream with its format. A second call is an
-    /// error (XAudio2 allows a single mastering voice): logged, returns 0.
+    /// voice and opens the AAudio stream with its format.
+    ///
+    /// The engine here is a process-wide singleton shared by every
+    /// `XAudio2Create` object, while on Windows each IXAudio2 instance owns
+    /// its mastering voice. The guest tears its IXAudio2 down and recreates
+    /// it when audio init does not complete; refusing the second mastering
+    /// voice then wedged init in a per-frame retry loop (run157: 389
+    /// refusals). Returning the existing master models the fresh instance.
+    /// `channels`/`sample_rate` of 0 mean XAUDIO2_DEFAULT_* (device format).
     pub fn create_master_voice(&self, sample_rate: u32, channels: u32) -> u64 {
         let mut master = self.inner.master.lock().unwrap();
-        if master.is_some() {
-            crate::glog!("[gow.audio] CreateMasteringVoice: already created, refusing second");
-            return 0;
+        if let Some(m) = *master {
+            return m.id;
         }
         let format = AudioFormat {
-            sample_rate: sample_rate.max(1),
-            channels: channels.max(1).min(u16::MAX as u32) as u16,
+            sample_rate: if sample_rate == 0 { 48000 } else { sample_rate },
+            channels: if channels == 0 { 2 } else { channels.min(u16::MAX as u32) } as u16,
             bits: MASTER_DEVICE_BITS,
         };
         let id = self.inner.next_id.fetch_add(1, Ordering::Relaxed);
@@ -675,11 +681,25 @@ impl AudioEngine {
         self.submit_buffer(voice, buf.audio_data as u64, buf.audio_bytes)
     }
 
+    pub fn voice_format(&self, voice: u64) -> Option<AudioFormat> {
+        self.voice(voice).map(|v| v.format)
+    }
+
     /// `IXAudio2Voice::SetVolume`.
     pub fn set_volume(&self, voice: u64, v: f32) {
         match self.voice(voice) {
             Some(vo) => vo.volume.store(v.to_bits(), Ordering::Relaxed),
             None => count_missing(&self.inner),
+        }
+    }
+
+    /// `IXAudio2Voice::DestroyVoice`. Destroying the master clears it so a
+    /// later CreateMasteringVoice builds a fresh one.
+    pub fn destroy_voice(&self, voice: u64) {
+        self.inner.voices.lock().unwrap().remove(&voice);
+        let mut master = self.inner.master.lock().unwrap();
+        if master.map(|m| m.id) == Some(voice) {
+            *master = None;
         }
     }
 
@@ -787,92 +807,170 @@ pub fn global() -> &'static AudioEngine {
 pub fn xaudio2_create_vtable(engine: &'static AudioEngine) -> u64 {
     use crate::hostcall;
 
-    // IXAudio2 layout (indices): 0 QueryInterface,1 AddRef,2 Release,
-    // 3 GetDeviceCount,4 GetDeviceDetails,5 CreateSourceVoice,
+    // IXAudio2 2.9 layout: 0 QueryInterface,1 AddRef,2 Release,
+    // 3 RegisterForCallbacks,4 UnregisterForCallbacks,5 CreateSourceVoice,
     // 6 CreateSubmixVoice,7 CreateMasteringVoice,8 StartEngine,9 StopEngine,
     // 10 CommitChanges,11 GetPerformanceData,12 SetDebugConfiguration.
+    // Every Create*Voice takes ppVoice as the FIRST argument after `this`
+    // (RDX); the previous wiring read channels/format from RDX and the out
+    // pointer from the stack, so the guest never received its mastering
+    // voice and retried audio init every frame (run157).
     const VT_LEN: usize = 13;
 
     let create_master = hostcall::register(move |cpu| unsafe {
         let c = &mut *cpu;
-        // (this, InputChannels, InputSampleRate, Flags, DeviceId,
-        //  pEffectChain, StreamCategory, ppMasteringVoice)
-        let channels = c.gpr.rdx as u32;
-        let rate = c.gpr.r8 as u32;
+        // (this, ppMasteringVoice, InputChannels, InputSampleRate, Flags,
+        //  szDeviceId, pEffectChain, StreamCategory)
+        let out = c.gpr.rdx;
+        let channels = c.gpr.r8 as u32;
+        let rate = c.gpr.r9 as u32;
         let voice = engine.create_master_voice(rate, channels);
-        let obj = make_source_voice_object(engine, voice.max(1));
-        let out = *((c.gpr.rsp + 0x40) as *const u64);
+        let obj = make_voice_object(engine, voice, VoiceKind::Master);
         if out != 0 && crate::dispatch::plausible_mem(out, 8) {
             *(out as *mut u64) = obj;
+            c.gpr.rax = 0; // S_OK
+        } else {
+            c.gpr.rax = 0x8007_0057; // E_INVALIDARG
         }
-        c.gpr.rax = 0; // S_OK
     });
 
     let create_source = hostcall::register(move |cpu| unsafe {
         let c = &mut *cpu;
-        // args: this(h), WAVEFORMATEX* (dx)
-        let wfx = c.gpr.rdx;
-        let fmt = audio_format_from_wfx(wfx).unwrap_or(AudioFormat { sample_rate: 48000, channels: 2, bits: 16 });
+        // (this, ppSourceVoice, pSourceFormat, Flags, MaxFrequencyRatio,
+        //  pCallback, pSendList, pEffectChain)
+        let out = c.gpr.rdx;
+        let fmt = audio_format_from_wfx(c.gpr.r8)
+            .unwrap_or(AudioFormat { sample_rate: 48000, channels: 2, bits: 16 });
         let voice = engine.create_source_voice(fmt);
-        // Return an IXAudio2SourceVoice: an object handle + its own vtable.
-        let obj = make_source_voice_object(engine, voice);
-        // (this, pSourceFormat, Flags, MaxFrequencyRatio, pCallback,
-        //  pSendList, pEffectChain, ppSourceVoice) — out is stack arg 8.
-        let out = *((c.gpr.rsp + 0x40) as *const u64);
+        let obj = make_voice_object(engine, voice, VoiceKind::Source);
         if out != 0 && crate::dispatch::plausible_mem(out, 8) {
             *(out as *mut u64) = obj;
+            c.gpr.rax = 0;
+        } else {
+            c.gpr.rax = 0x8007_0057;
         }
-        c.gpr.rax = 0; // S_OK
     });
 
-    let start_engine = hostcall::register(|cpu| unsafe { (*cpu).gpr.rax = 0; });
-    let stop_engine = hostcall::register(|cpu| unsafe { (*cpu).gpr.rax = 0; });
-    let query_interface = hostcall::register(|cpu| unsafe { (*cpu).gpr.rax = 0; });
+    let create_submix = hostcall::register(move |cpu| unsafe {
+        let c = &mut *cpu;
+        // (this, ppSubmixVoice, InputChannels, InputSampleRate, Flags,
+        //  ProcessingStage, pSendList, pEffectChain)
+        let out = c.gpr.rdx;
+        let channels = c.gpr.r8 as u32;
+        let rate = c.gpr.r9 as u32;
+        let voice = engine.create_submix_voice(channels, rate, 0);
+        let obj = make_voice_object(engine, voice, VoiceKind::Submix);
+        if out != 0 && crate::dispatch::plausible_mem(out, 8) {
+            *(out as *mut u64) = obj;
+            c.gpr.rax = 0;
+        } else {
+            c.gpr.rax = 0x8007_0057;
+        }
+    });
+
+    let ok = hostcall::register(|cpu| unsafe { (*cpu).gpr.rax = 0; });
+    let add_ref = hostcall::register(|cpu| unsafe { (*cpu).gpr.rax = 2; });
+    let release = hostcall::register(|cpu| unsafe { (*cpu).gpr.rax = 1; });
+    // Register/UnregisterForCallbacks: the engine callback is accepted and
+    // stored nowhere — OnProcessingPassStart/End are not delivered yet, but
+    // refusing registration made the guest abort audio init and retry.
+    let query_interface = hostcall::register(|cpu| unsafe {
+        let c = &mut *cpu;
+        // (this, riid, ppvObject)
+        let out = c.gpr.r8;
+        if out != 0 && crate::dispatch::plausible_mem(out, 8) {
+            *(out as *mut u64) = c.gpr.rcx;
+            c.gpr.rax = 0;
+        } else {
+            c.gpr.rax = 0x8007_0057;
+        }
+    });
 
     let vt = hostcall::build_vtable(&[
         (0, query_interface),
+        (1, add_ref),
+        (2, release),
+        (3, ok),
+        (4, ok),
         (5, create_source),
+        (6, create_submix),
         (7, create_master),
-        (8, start_engine),
-        (9, stop_engine),
+        (8, ok),
+        (9, ok),
+        (10, ok),
     ], VT_LEN);
     hostcall::make_com_object(vt)
 }
 
-/// Build an `IXAudio2SourceVoice` object: returns its vtable pointer. The voice
-/// id is stashed in the object so the methods can find the real voice.
-fn make_source_voice_object(engine: &'static AudioEngine, voice: u64) -> u64 {
+/// Build an `IXAudio2*Voice` object. The voice id is stashed in the object
+/// so the methods can find the real voice. Slot 19 differs by kind:
+/// Source = Start, Master = GetChannelMask.
+fn make_voice_object(engine: &'static AudioEngine, voice: u64, kind: VoiceKind) -> u64 {
     use crate::hostcall;
-    // IXAudio2Voice base: 12 SetVolume ...; source: 19 Start,20 Stop,21 Submit.
-    const VT_LEN: usize = 24;
+    const VT_LEN: usize = 29;
     let submit = hostcall::register(move |cpu| unsafe {
         let c = &mut *cpu;
-        let buf = c.gpr.rdx; // XAUDIO2_BUFFER*
-        let ok = engine.submit_xaudio2_buffer(voice, buf);
+        let ok = engine.submit_xaudio2_buffer(voice, c.gpr.rdx);
         c.gpr.rax = if ok { 0 } else { 0x8000_4005 };
     });
     let start = hostcall::register(move |cpu| unsafe {
-        let c = &mut *cpu;
         engine.start(voice);
-        c.gpr.rax = 0;
+        (*cpu).gpr.rax = 0;
     });
     let stop = hostcall::register(move |cpu| unsafe {
-        let c = &mut *cpu;
         engine.stop(voice);
-        c.gpr.rax = 0;
+        (*cpu).gpr.rax = 0;
+    });
+    let flush = hostcall::register(move |cpu| unsafe {
+        engine.flush_source_buffers(voice);
+        (*cpu).gpr.rax = 0;
+    });
+    let destroy = hostcall::register(move |cpu| unsafe {
+        engine.destroy_voice(voice);
     });
     let set_vol = hostcall::register(move |cpu| unsafe {
         let c = &mut *cpu;
         // f32 volume passed by value in XMM1 (RDX); read its low 32 bits.
-        let v = f32::from_bits(c.gpr.rdx as u32);
-        engine.set_volume(voice, v);
+        engine.set_volume(voice, f32::from_bits(c.gpr.rdx as u32));
         c.gpr.rax = 0;
     });
+    let get_details = hostcall::register(move |cpu| unsafe {
+        let c = &mut *cpu;
+        // (this, XAUDIO2_VOICE_DETAILS*): CreationFlags, ActiveFlags,
+        // InputChannels, InputSampleRate.
+        let out = c.gpr.rdx;
+        if out != 0 && crate::dispatch::plausible_mem(out, 16) {
+            let (ch, rate) = engine.voice_format(voice)
+                .map(|f| (f.channels as u32, f.sample_rate))
+                .unwrap_or((2, 48000));
+            let p = out as *mut u32;
+            *p = 0;
+            *p.add(1) = 0;
+            *p.add(2) = ch;
+            *p.add(3) = rate;
+        }
+    });
+    let get_channel_mask = hostcall::register(move |cpu| unsafe {
+        let c = &mut *cpu;
+        let out = c.gpr.rdx;
+        if out != 0 && crate::dispatch::plausible_mem(out, 4) {
+            *(out as *mut u32) = 0x3; // FL | FR
+            c.gpr.rax = 0;
+        } else {
+            c.gpr.rax = 0x8007_0057;
+        }
+    });
+    let ok = hostcall::register(|cpu| unsafe { (*cpu).gpr.rax = 0; });
+    let slot19 = if kind == VoiceKind::Master { get_channel_mask } else { start };
     hostcall::make_com_object(hostcall::build_vtable(&[
+        (0, get_details),
+        (1, ok),  // SetOutputVoices
         (12, set_vol),
-        (19, start),
+        (18, destroy),
+        (19, slot19),
         (20, stop),
         (21, submit),
+        (22, flush),
     ], VT_LEN))
 }
 
@@ -1208,8 +1306,13 @@ mod tests {
         // Submit 4 stereo frames of silence.
         let pcm = vec![0u8; 4 * 2 * 2];
         assert!(e.submit_buffer(s, pcm.as_ptr() as u64, pcm.len() as u32));
-        // A second mastering voice is refused.
-        assert_eq!(e.create_master_voice(48000, 2), 0);
+        // A second mastering voice returns the existing master (the engine
+        // is shared across XAudio2Create instances; refusing wedged the
+        // guest in a per-frame audio-init retry loop).
+        assert_eq!(e.create_master_voice(48000, 2), m);
+        // XAUDIO2_DEFAULT_CHANNELS/SAMPLERATE (0,0) after destroy rebuilds.
+        e.destroy_voice(m);
+        assert_ne!(e.create_master_voice(0, 0), 0);
         e.stop(s);
     }
 }
