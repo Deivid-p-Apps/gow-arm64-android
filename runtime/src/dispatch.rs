@@ -1772,10 +1772,11 @@ pub unsafe extern "C" fn gow_trace_enter(cpu: *mut GowCpu, rva: u32) {
             crate::glog!("[gow.inst] f_{rva:x} rcx=0x{:x} rdx=0x{:x} r8=0x{:x} r9=0x{:x} gen630={} ra=0x{ra:x} trace={}",
                 c.gpr.rcx, c.gpr.rdx, c.gpr.r8, c.gpr.r9, rd4(0x14506c630), format_trace(c));
         } else if rva == 0x156370 {
-            crate::glog!("[gow.inst] filter156370 rcx=0x{:x} rdx=0x{:x} r8=0x{:x} r9=0x{:x} byte278=0x{:x} gen630={} xmm0={:x}/{:x} xmm1={:x}/{:x} ra=0x{ra:x} trace={}",
+            crate::glog!("[gow.inst] filter156370 rcx=0x{:x} rdx=0x{:x} r8=0x{:x} r9=0x{:x} byte278=0x{:x} gen630={} tls58={} zero_vec=[0x{:x} 0x{:x}] xmm0={:x}/{:x} xmm1={:x}/{:x} ra=0x{ra:x} trace={}",
                 c.gpr.rcx, c.gpr.rdx, c.gpr.r8, c.gpr.r9,
                 if plausible_mem(c.gpr.rcx + 0x278, 1) { *((c.gpr.rcx + 0x278) as *const u8) } else { 0 },
-                rd4(0x14506c630),
+                rd4(0x14506c630), rd4(rd(rd(c.teb + 0x58)) + 0x58),
+                rd(0x14506c620), rd(0x14506c628),
                 c.xmm[0].0[0], c.xmm[0].0[1], c.xmm[1].0[0], c.xmm[1].0[1], format_trace(c));
         } else if rva == 0x468880 || rva == 0x4f1e90 || rva == 0x4ef500 || rva == 0x4b45b0 || rva == 0x787dc0 {
             // Level GO map: staging in f_4ef500 (name at inst+0x38, key =
@@ -1799,9 +1800,10 @@ pub unsafe extern "C" fn gow_trace_enter(cpu: *mut GowCpu, rva: u32) {
                         break;
                     }
                 }
-                crate::glog!("[gow.inst] lua-lookup #{n} level=0x{:x} name={:?} r8=0x{:x} [r8]=0x{:x} r9=0x{:x} [r9]=[0x{:x} 0x{:x}] stack=[0x{:x} 0x{:x} 0x{:x}] mapcount={mc} ez={found} ra=0x{ra:x}",
+                crate::glog!("[gow.inst] lua-lookup #{n} level=0x{:x} name={:?} r8=0x{:x} [r8]=0x{:x} r9=0x{:x} [r9]=[0x{:x} 0x{:x}] stack=[0x{:x} 0x{:x} 0x{:x}] mapcount={mc} zero_vec=[0x{:x} 0x{:x}] sentinel_ef6f08=0x{:x} ez={found} ra=0x{ra:x}",
                     c.gpr.rcx, cstr(c.gpr.rdx), c.gpr.r8, rd(c.gpr.r8), c.gpr.r9, rd(c.gpr.r9), rd(c.gpr.r9 + 8),
-                    rd(c.gpr.rsp + 0x20), rd(c.gpr.rsp + 0x28), rd(c.gpr.rsp + 0x30));
+                    rd(c.gpr.rsp + 0x20), rd(c.gpr.rsp + 0x28), rd(c.gpr.rsp + 0x30),
+                    rd(0x14506c620), rd(0x14506c628), rd4(0x140ef6f08));
             } else if rva == 0x4b45b0 {
                 crate::glog!("[gow.inst] map-build #{n} wad=0x{:x} staging_count={} cur_wad=0x{:x} old_mapcount={} ra=0x{ra:x} trace={}",
                     c.gpr.rcx, rd4(0x142018970), rd(0x142018928), rd4(c.gpr.rcx + 0x2d8), format_trace(c));
