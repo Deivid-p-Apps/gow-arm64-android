@@ -1610,6 +1610,12 @@ pub unsafe extern "C" fn gow_trace_enter(cpu: *mut GowCpu, rva: u32) {
             crate::glog!("[gow.asset] HERO cur_obj=0x{cur:x} q=[0x{:x} 0x{:x} 0x{:x}] word_e=0x{:x}",
                 rd(cur), rd(cur+8), rd(cur+0x10),
                 if plausible_mem(cur+0xe,2) { *((cur+0xe) as *const u16) } else { 0 });
+            let idx = if plausible_mem(cur+0x10,2) { *((cur+0x10) as *const u16) as u64 } else { 0 };
+            let scene = rd(c.gpr.rcx + 0x3330 + idx*8);
+            let pool = rd(scene + 0x70);
+            crate::glog!("[gow.asset] HERO idx={idx} scene=0x{scene:x} [scene]=0x{:x} pool70=0x{pool:x} pool_q=[0x{:x} 0x{:x} 0x{:x} 0x{:x}] scene70_88=[0x{:x} 0x{:x} 0x{:x} 0x{:x}]",
+                rd(scene), rd(pool), rd(pool+8), rd(pool+0x10), rd(pool+0x20),
+                rd(scene+0x70), rd(scene+0x78), rd(scene+0x80), rd(scene+0x88));
         }
     }
     if (rva == 0x4f8cf0 || rva == 0x423100 || rva == 0x60eda0 || rva == 0x60d8b0 || rva == 0xc3390
