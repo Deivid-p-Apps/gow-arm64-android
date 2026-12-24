@@ -1744,6 +1744,73 @@ pub unsafe extern "C" fn gow_trace_enter(cpu: *mut GowCpu, rva: u32) {
             }
         }
     }
+    // Instance-creation trace (entityZone02): desc goentityzone02 registers
+    // (type1 flags 0x3d) but no instance/alias entityZone02 is created.
+    // Log register/placeholder-create entries deduped by parent hash, and
+    // every lookup of the entityZone02 hash, with caller + call ring.
+    if (rva == 0x60ecb0 || rva == 0x60dd80 || rva == 0x423100 || rva == 0x60eda0
+        || rva == 0x60d4b0 || rva == 0x672890 || rva == 0x423190 || rva == 0x673d00)
+        && std::env::var_os("GOW_INSTTRACE").is_some()
+    {
+        let rd = |a: u64| -> u64 { if plausible_mem(a, 8) { *(a as *const u64) } else { 0 } };
+        let rd4 = |a: u64| -> u64 { if plausible_mem(a, 4) { *(a as *const u32) as u64 } else { 0 } };
+        let ra = if plausible_mem(c.gpr.rsp, 8) { *(c.gpr.rsp as *const u64) } else { 0 };
+        let ra = ra.wrapping_sub(0x140000000);
+        let cstr = |p0: u64| -> String {
+            let mut s = String::new();
+            let mut p = p0;
+            while plausible_mem(p, 1) && s.len() < 64 {
+                let b = *(p as *const u8);
+                if !(0x20..0x7f).contains(&b) { break; }
+                s.push(b as char); p += 1;
+            }
+            s
+        };
+        const EZ: u64 = 0xea764e493c4c5990;
+        if rva == 0x673d00 {
+            // Level tick: manifest placeholder loop is time-sliced; flag
+            // 0x1000 at [bf0+0x20] can advance state past unfinished loop.
+            static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+            let bf0 = rd(0x144fe9bf0);
+            let key = rd4(0x142d438f4) << 32 | rd4(bf0 + 0x20);
+            if LAST.swap(key, std::sync::atomic::Ordering::Relaxed) != key {
+                crate::glog!("[gow.inst] leveltick sub={} bf0=0x{bf0:x} bf0flags=0x{:x} manifest=0x{:x} mancount={} idx71c={} idx728={} scope_depth={}",
+                    rd4(0x142d438f4), rd4(bf0 + 0x20), rd(0x14506c720),
+                    rd4(rd(0x14506c720) + 8), rd4(0x14506c71c), rd4(0x14506c728), rd4(0x14123bfbc));
+            }
+        } else if rva == 0x423100 || rva == 0x423190 || rva == 0x60eda0 {
+            // f_423100(rcx=hash); f_423190(rcx=name); f_60eda0(rcx=desc)
+            let hit = (rva == 0x423100 && c.gpr.rcx == EZ)
+                || (rva == 0x423190 && cstr(c.gpr.rcx).eq_ignore_ascii_case("entityZone02"))
+                || (rva == 0x60eda0 && cstr(c.gpr.rcx + 0x18).eq_ignore_ascii_case("goentityzone02"));
+            if hit {
+                crate::glog!("[gow.inst] LOOKUP f_{rva:x} entityZone02 rcx=0x{:x} rdx=0x{:x} r8=0x{:x} r9=0x{:x} ra=0x{ra:x} scope_depth={} trace={}",
+                    c.gpr.rcx, c.gpr.rdx, c.gpr.r8, c.gpr.r9, rd4(0x14123bfbc), format_trace(c));
+            }
+        } else if rva == 0x672890 {
+            crate::glog!("[gow.inst] wad-final wad=0x{:x} name={:?} ra=0x{ra:x} scope_depth={}",
+                c.gpr.rcx, cstr(c.gpr.rdx), rd4(0x14123bfbc));
+        } else if rva == 0x60d4b0 {
+            crate::glog!("[gow.inst] placeholder-req hash=0x{:x} count={} ra=0x{ra:x} scope_depth={} trace={}",
+                c.gpr.rcx, c.gpr.rdx, rd4(0x14123bfbc), format_trace(c));
+        } else {
+            // f_60ecb0 register(ent=rcx) / f_60dd80 placeholder(rcx,rdx=desc?)
+            static SEEN: OnceLock<Mutex<std::collections::HashSet<(u32, u64)>>> = OnceLock::new();
+            static TOTAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let total = TOTAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            let ent = c.gpr.rcx;
+            let parent_hash = rd(ent + 0x30);
+            let seen = SEEN.get_or_init(|| Mutex::new(std::collections::HashSet::new()));
+            let fresh = seen.lock().unwrap().insert((rva, parent_hash ^ rd(ent + 0x58)));
+            if fresh || total % 5000 == 0 {
+                crate::glog!("[gow.inst] #{} f_{rva:x} rcx=0x{:x} rdx=0x{:x} r8=0x{:x} r9=0x{:x} ra=0x{ra:x} scope_depth={} ent_q=[0x{:x} 0x{:x} 0x{:x} 0x{:x} 0x{:x} 0x{:x} 0x{:x} 0x{:x} 0x{:x} 0x{:x} 0x{:x} 0x{:x}] name18={:?} name20={:?} rdxname18={:?} trace={}",
+                    total, c.gpr.rcx, c.gpr.rdx, c.gpr.r8, c.gpr.r9, rd4(0x14123bfbc),
+                    rd(ent), rd(ent+8), rd(ent+0x10), rd(ent+0x18), rd(ent+0x20), rd(ent+0x28),
+                    rd(ent+0x30), rd(ent+0x38), rd(ent+0x40), rd(ent+0x48), rd(ent+0x50), rd(ent+0x58),
+                    cstr(ent + 0x18), cstr(ent + 0x20), cstr(rd(ent + 0x30) + 0x18), format_trace(c));
+            }
+        }
+    }
     // Wad connect trace: desc registration happens in per-asset connect
     // (vtbl+0x90 via f_4a87a0) with wad desc map pushed as scope by
     // f_4b8540. Log chunk/asset counts, deps, and BST inserts of interest.
