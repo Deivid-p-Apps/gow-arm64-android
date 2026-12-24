@@ -1775,15 +1775,26 @@ pub unsafe extern "C" fn gow_trace_enter(cpu: *mut GowCpu, rva: u32) {
             let cnt = CNT.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
             let n = { let mut m = cnt.lock().unwrap(); let e = m.entry(rva).or_insert(0); *e += 1; *e };
             if rva == 0x787dc0 {
-                crate::glog!("[gow.inst] lua-lookup #{n} level=0x{:x} name={:?} mapcount={} keys=0x{:x} vals=0x{:x} ra=0x{ra:x}",
-                    c.gpr.rcx, cstr(c.gpr.rdx), rd4(c.gpr.rcx + 0x2d8), rd(c.gpr.rcx + 0x2e0), rd(c.gpr.rcx + 0x2e8));
+                let (mc, keys, vals) = (rd4(c.gpr.rcx + 0x2d8), rd(c.gpr.rcx + 0x2e0), rd(c.gpr.rcx + 0x2e8));
+                let mut found = String::from("absent");
+                for i in 0..mc.min(40000) {
+                    if rd(keys + i * 8) == 0xea764e493c4c5990 {
+                        let obj = rd(vals + i * 8);
+                        found = format!("idx={i} obj=0x{obj:x} active_byte=0x{:x} name={:?}",
+                            if plausible_mem(obj + 0xc, 1) { *((obj + 0xc) as *const u8) } else { 0 },
+                            cstr(rd(obj + 0x38)));
+                        break;
+                    }
+                }
+                crate::glog!("[gow.inst] lua-lookup #{n} level=0x{:x} name={:?} mapcount={mc} keys=0x{keys:x} vals=0x{vals:x} ez={found} ra=0x{ra:x}",
+                    c.gpr.rcx, cstr(c.gpr.rdx));
             } else if rva == 0x4b45b0 {
                 crate::glog!("[gow.inst] map-build #{n} wad=0x{:x} staging_count={} cur_wad=0x{:x} old_mapcount={} ra=0x{ra:x} trace={}",
                     c.gpr.rcx, rd4(0x142018970), rd(0x142018928), rd4(c.gpr.rcx + 0x2d8), format_trace(c));
             } else {
                 // name candidates: inst+0x38 (f_4ef500/f_4f1e90 rcx=inst?),
                 // desc+0x30 (f_468880 rdx=desc, inst=desc-8)
-                let nm = if rva == 0x468880 { cstr(c.gpr.rdx + 0x30) } else { cstr(c.gpr.rcx + 0x38) };
+                let nm = if rva == 0x468880 { cstr(rd(c.gpr.rdx + 0x30)) } else { cstr(rd(c.gpr.rcx + 0x38)) };
                 if nm.to_ascii_lowercase().contains("entityzone") || n % 2000 == 0 {
                     crate::glog!("[gow.inst] f_{rva:x} #{n} rcx=0x{:x} rdx=0x{:x} r8=0x{:x} name={nm:?} dword0=0x{:x} ctxwin={} staging={} cur_wad=0x{:x} ra=0x{ra:x} trace={}",
                         c.gpr.rcx, c.gpr.rdx, c.gpr.r8,
