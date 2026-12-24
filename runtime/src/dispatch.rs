@@ -1750,7 +1750,7 @@ pub unsafe extern "C" fn gow_trace_enter(cpu: *mut GowCpu, rva: u32) {
     // every lookup of the entityZone02 hash, with caller + call ring.
     if (rva == 0x60ecb0 || rva == 0x60dd80 || rva == 0x423100 || rva == 0x60eda0
         || rva == 0x60d4b0 || rva == 0x672890 || rva == 0x423190 || rva == 0x673d00 || rva == 0x4e90a0
-        || rva == 0x468880 || rva == 0x4f1e90 || rva == 0x4ef500 || rva == 0x4b45b0 || rva == 0x787dc0 || rva == 0x156370)
+        || rva == 0x468880 || rva == 0x4f1e90 || rva == 0x4ef500 || rva == 0x4b45b0 || rva == 0x787dc0 || rva == 0x156370 || rva == 0x156484 || rva == 0x786ae0)
         && std::env::var_os("GOW_INSTTRACE").is_some()
     {
         let rd = |a: u64| -> u64 { if plausible_mem(a, 8) { *(a as *const u64) } else { 0 } };
@@ -1768,9 +1768,14 @@ pub unsafe extern "C" fn gow_trace_enter(cpu: *mut GowCpu, rva: u32) {
             s
         };
         const EZ: u64 = 0xea764e493c4c5990;
-        if rva == 0x156370 {
-            crate::glog!("[gow.inst] filter156370 rcx=0x{:x} rdx=0x{:x} r8=0x{:x} r9=0x{:x} xmm0={:x}/{:x} xmm1={:x}/{:x} ra=0x{ra:x} trace={}",
+        if rva == 0x156484 || rva == 0x786ae0 {
+            crate::glog!("[gow.inst] f_{rva:x} rcx=0x{:x} rdx=0x{:x} r8=0x{:x} r9=0x{:x} gen630={} ra=0x{ra:x} trace={}",
+                c.gpr.rcx, c.gpr.rdx, c.gpr.r8, c.gpr.r9, rd4(0x14506c630), format_trace(c));
+        } else if rva == 0x156370 {
+            crate::glog!("[gow.inst] filter156370 rcx=0x{:x} rdx=0x{:x} r8=0x{:x} r9=0x{:x} byte278=0x{:x} gen630={} xmm0={:x}/{:x} xmm1={:x}/{:x} ra=0x{ra:x} trace={}",
                 c.gpr.rcx, c.gpr.rdx, c.gpr.r8, c.gpr.r9,
+                if plausible_mem(c.gpr.rcx + 0x278, 1) { *((c.gpr.rcx + 0x278) as *const u8) } else { 0 },
+                rd4(0x14506c630),
                 c.xmm[0].0[0], c.xmm[0].0[1], c.xmm[1].0[0], c.xmm[1].0[1], format_trace(c));
         } else if rva == 0x468880 || rva == 0x4f1e90 || rva == 0x4ef500 || rva == 0x4b45b0 || rva == 0x787dc0 {
             // Level GO map: staging in f_4ef500 (name at inst+0x38, key =
