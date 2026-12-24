@@ -1595,6 +1595,35 @@ pub unsafe extern "C" fn gow_trace_enter(cpu: *mut GowCpu, rva: u32) {
     let i = (c.call_trace_pos & 31) as usize;
     c.call_trace[i] = rva;
     c.call_trace_pos = c.call_trace_pos.wrapping_add(1);
+    // Wad load state machine trace: f_678aa0 dispatches per-category
+    // handlers; level = state 8 / f_673d00 with its own manifest loop.
+    if (rva == 0x678aa0 || rva == 0x673d00 || rva == 0x676680 || rva == 0x421040
+        || rva == 0x67a4d0 || rva == 0x431b90)
+        && std::env::var_os("GOW_GOTRACE").is_some()
+    {
+        let rd = |a: u64| -> u64 { if plausible_mem(a, 8) { *(a as *const u64) } else { 0 } };
+        let rd4 = |a: u64| -> u64 { if plausible_mem(a, 4) { *(a as *const u32) as u64 } else { 0 } };
+        let state = rd4(0x1422e34b0);
+        let sub = rd4(0x142d438f4);
+        static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+        let key = (state << 32) | sub;
+        if rva != 0x678aa0 || LAST.swap(key, std::sync::atomic::Ordering::Relaxed) != key {
+            let bf0 = rd(0x144fe9bf0);
+            let mut nm = String::new();
+            let mut p = bf0 + 0x84;
+            while bf0 != 0 && plausible_mem(p, 1) && nm.len() < 64 {
+                let b = *(p as *const u8);
+                if b == 0 { break; }
+                nm.push(b as char);
+                p += 1;
+            }
+            crate::glog!("[gow.wadsm] f_{rva:x} state={state} sub={sub} rcx=0x{:x} rdx=0x{:x} slots bc0=0x{:x} bc8=0x{:x} bd0=0x{:x} bd8=0x{:x} bf0=0x{bf0:x} bf0name={nm:?} bf0flags=0x{:x} wad6950=0x{:x} manifest=0x{:x} mancount={}",
+                c.gpr.rcx, c.gpr.rdx,
+                rd(0x144fe9bc0), rd(0x144fe9bc8), rd(0x144fe9bd0), rd(0x144fe9bd8),
+                rd4(bf0 + 0x20), rd(0x1422c6950),
+                rd(0x14506c720), rd4(rd(0x14506c720) + 8));
+        }
+    }
     // GO registry trace (For100_River entityZone02 Lua abort): log every
     // placeholder create / entity register / name lookup / wad final step
     // with hashes so a missing GO can be followed through connect phase.
