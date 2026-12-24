@@ -1595,6 +1595,44 @@ pub unsafe extern "C" fn gow_trace_enter(cpu: *mut GowCpu, rva: u32) {
     let i = (c.call_trace_pos & 31) as usize;
     c.call_trace[i] = rva;
     c.call_trace_pos = c.call_trace_pos.wrapping_add(1);
+    // GO registry trace (For100_River entityZone02 Lua abort): log every
+    // placeholder create / entity register / name lookup / wad final step
+    // with hashes so a missing GO can be followed through connect phase.
+    if (rva == 0x60ecb0 || rva == 0x60dd80 || rva == 0x4f8cf0 || rva == 0x672890
+        || rva == 0x60eda0 || rva == 0x60d9e0)
+        && std::env::var_os("GOW_GOTRACE").is_some()
+    {
+        static GN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = GN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if n < 400_000 {
+            let rd = |a: u64| -> u64 { if plausible_mem(a, 8) { *(a as *const u64) } else { 0 } };
+            let ra = if plausible_mem(c.gpr.rsp, 8) { *(c.gpr.rsp as *const u64) } else { 0 };
+            if rva == 0x60ecb0 {
+                let ent = c.gpr.rcx;
+                let w = if plausible_mem(ent + 0xe, 2) { *((ent + 0xe) as *const u16) as u64 } else { 0 };
+                crate::glog!("[gow.go] #{n} register ent=0x{ent:x} q=[0x{:x} 0x{:x} 0x{:x} 0x{:x} 0x{:x} 0x{:x} 0x{:x} 0x{:x}] scene_word=0x{w:x} ra=0x{:x}",
+                    rd(ent), rd(ent+8), rd(ent+0x10), rd(ent+0x18), rd(ent+0x20), rd(ent+0x28), rd(ent+0x30), rd(ent+0x58),
+                    ra.wrapping_sub(c.image_base));
+            } else if rva == 0x672890 {
+                let mut s = String::new();
+                let mut p = c.gpr.rdx;
+                while plausible_mem(p, 1) && s.len() < 96 {
+                    let b = *(p as *const u8);
+                    if b == 0 { break; }
+                    s.push(b as char);
+                    p += 1;
+                }
+                crate::glog!("[gow.go] #{n} wad-final wad=0x{:x} name={s:?} [wad+0x50]=0x{:x} ra=0x{:x}",
+                    c.gpr.rcx, rd(c.gpr.rcx + 0x50), ra.wrapping_sub(c.image_base));
+            } else {
+                let d = if rva == 0x60eda0 || rva == 0x4f8cf0 { c.gpr.rcx } else { c.gpr.rdx };
+                crate::glog!("[gow.go] #{n} f_{rva:x} rcx=0x{:x} rdx=0x{:x} r8=0x{:x} r9=0x{:x} desc_q=[0x{:x} 0x{:x} 0x{:x} 0x{:x} 0x{:x} 0x{:x}] ra=0x{:x}",
+                    c.gpr.rcx, c.gpr.rdx, c.gpr.r8, c.gpr.r9,
+                    rd(d), rd(d+8), rd(d+0x10), rd(d+0x18), rd(d+0x20), rd(d+0x28),
+                    ra.wrapping_sub(c.image_base));
+            }
+        }
+    }
     if (rva == 0x468880 || rva == 0x4a8670)
         && std::env::var_os("GOW_ASSETTRACE").is_some() {
         let rd = |a: u64| -> u64 { if plausible_mem(a, 8) { *(a as *const u64) } else { 0 } };
