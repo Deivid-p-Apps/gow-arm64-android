@@ -1784,8 +1784,10 @@ pub unsafe extern "C" fn gow_trace_enter(cpu: *mut GowCpu, rva: u32) {
                 for i in 0..mc.min(40000) {
                     if rd(keys + i * 8) == 0xea764e493c4c5990 {
                         let obj = rd(vals + i * 8);
-                        found = format!("idx={i} obj=0x{obj:x} active_byte=0x{:x} name={:?} q=[0x{:x} 0x{:x} 0x{:x} 0x{:x} 0x{:x} 0x{:x} 0x{:x} 0x{:x} 0x{:x} 0x{:x}]",
+                        found = format!("idx={i} obj=0x{obj:x} active_byte=0x{:x} byte278=0x{:x} dword278=0x{:x} name={:?} q=[0x{:x} 0x{:x} 0x{:x} 0x{:x} 0x{:x} 0x{:x} 0x{:x} 0x{:x} 0x{:x} 0x{:x}]",
                             if plausible_mem(obj + 0xc, 1) { *((obj + 0xc) as *const u8) } else { 0 },
+                            if plausible_mem(obj + 0x278, 1) { *((obj + 0x278) as *const u8) } else { 0 },
+                            rd4(obj + 0x278),
                             cstr(rd(obj + 0x38)),
                             rd(obj), rd(obj+8), rd(obj+0x10), rd(obj+0x18), rd(obj+0x20),
                             rd(obj+0x28), rd(obj+0x30), rd(obj+0x40), rd(obj+0x48), rd(obj+0x50));
