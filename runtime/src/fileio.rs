@@ -103,33 +103,44 @@ impl FileTable {
         if path.exists() {
             return path.to_path_buf();
         }
-        let mut cur = PathBuf::new();
-        for comp in path.components() {
-            let cand = cur.join(comp.as_os_str());
-            if cand.exists() {
-                cur = cand;
-                continue;
+        // Backtracking walk: an exact-case directory can be a dead end
+        // (an empty PC_LE created by an earlier failed open, while the
+        // wads live in pc_le). Prefer exact, fall back to any
+        // case-insensitive sibling that lets the rest resolve.
+        fn walk(cur: &std::path::Path, comps: &[std::ffi::OsString]) -> Option<PathBuf> {
+            if comps.is_empty() {
+                return Some(cur.to_path_buf());
             }
-            let want = comp.as_os_str().to_string_lossy().to_lowercase();
-            let mut found = None;
-            if let Ok(rd) = std::fs::read_dir(if cur.as_os_str().is_empty() {
-                std::path::Path::new(".")
-            } else {
-                &cur
-            }) {
+            let exact = cur.join(&comps[0]);
+            if exact.exists() {
+                if let Some(p) = walk(&exact, &comps[1..]) {
+                    return Some(p);
+                }
+            }
+            let want = comps[0].to_string_lossy().to_lowercase();
+            let dir = if cur.as_os_str().is_empty() { std::path::Path::new(".") } else { cur };
+            if let Ok(rd) = std::fs::read_dir(dir) {
                 for e in rd.flatten() {
-                    if e.file_name().to_string_lossy().to_lowercase() == want {
-                        found = Some(e.path());
-                        break;
+                    if e.file_name().to_string_lossy().to_lowercase() == want
+                        && e.path() != exact
+                    {
+                        if let Some(p) = walk(&e.path(), &comps[1..]) {
+                            return Some(p);
+                        }
                     }
                 }
             }
-            match found {
-                Some(f) => cur = f,
-                None => return path.to_path_buf(),
-            }
+            None
         }
-        cur
+        let comps: Vec<std::ffi::OsString> =
+            path.components().map(|c| c.as_os_str().to_os_string()).collect();
+        // Root component ("/") is not a real name; start from it directly.
+        let (root, rest) = if path.is_absolute() {
+            (PathBuf::from("/"), &comps[1..])
+        } else {
+            (PathBuf::new(), &comps[..])
+        };
+        walk(&root, rest).unwrap_or_else(|| path.to_path_buf())
     }
 
     /// The configured game directory (host path). Used by handlers that must
@@ -140,8 +151,12 @@ impl FileTable {
 
     pub fn create(&self, win_path: &str, access: u32, disposition: u32) -> u64 {
         let path = self.translate(win_path);
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
+        // Only materialize parents when creating: creating them for an
+        // OPEN_EXISTING probe (PC_LE/) poisons later case resolution.
+        if matches!(disposition, CREATE_ALWAYS | CREATE_NEW | OPEN_ALWAYS) {
+            if let Some(parent) = path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
         }
         let read = access & GENERIC_READ != 0;
         let write = access & GENERIC_WRITE != 0;
@@ -391,5 +406,22 @@ impl FileTable {
         let ptr = v.as_ptr() as u64;
         std::mem::forget(v);
         ptr
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_case_backtracks_past_empty_exact_dir() {
+        let base = std::env::temp_dir().join(format!("gow-case-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("wad/PC_LE")).unwrap();
+        std::fs::create_dir_all(base.join("wad/pc_le")).unwrap();
+        std::fs::write(base.join("wad/pc_le/r_system.wad"), b"x").unwrap();
+        let want = base.join("wad/PC_LE/R_System.wad");
+        assert_eq!(FileTable::resolve_case(&want), base.join("wad/pc_le/r_system.wad"));
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
