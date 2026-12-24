@@ -1,5 +1,5 @@
 diff --git a/src/d3d11/d3d11_device.cpp b/src/d3d11/d3d11_device.cpp
-index 97df7a0..ac85a1a 100644
+index 97df7a0..d66e423 100644
 --- a/src/d3d11/d3d11_device.cpp
 +++ b/src/d3d11/d3d11_device.cpp
 @@ -179,6 +179,14 @@ namespace dxvk {
@@ -17,3 +17,14 @@ index 97df7a0..ac85a1a 100644
      desc.SampleDesc     = pDesc->SampleDesc;
      desc.Usage          = pDesc->Usage;
      desc.BindFlags      = pDesc->BindFlags;
+@@ -267,6 +275,10 @@ namespace dxvk {
+     desc.Depth          = pDesc->Depth;
+     desc.MipLevels      = pDesc->MipLevels;
+     desc.Format         = pDesc->Format;
++    if (desc.Format == DXGI_FORMAT_UNKNOWN) {
++      Logger::err(str::format("gow: tex3d fmt0 ", desc.Width, "x", desc.Height, "x", desc.Depth));
++      desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
++    }
+     desc.Usage          = pDesc->Usage;
+     desc.BindFlags      = pDesc->BindFlags;
+     desc.CPUAccessFlags = pDesc->CPUAccessFlags;
