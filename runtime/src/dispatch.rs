@@ -1445,7 +1445,8 @@ pub unsafe extern "C" fn gow_call_ptr(cpu: *mut GowCpu, target_va: u64) {
                 let mut nn = String::new();
                 for k in 0..256u64 {
                     if rd(c.image_base + 0x123b5d0 + k * 8) != 0 {
-                        nn.push_str(&format!("{k:x} "));
+                        let h = rd(c.image_base + 0x123b5d0 + k * 8);
+                        nn.push_str(&format!("{k:x}:h=0x{h:x},vt=0x{:x},v20=0x{:x},v28=0x{:x} ", rd(h), rd(rd(h)+0x20), rd(rd(h)+0x28)));
                     }
                 }
                 crate::glog!("[gow.MISSCALL]   rdi=0x{:x} [rdi]=0x{:x} byte[rdi+8]=0x{tb:x} handler=0x{:x} handlers_nonnull: {nn}",
