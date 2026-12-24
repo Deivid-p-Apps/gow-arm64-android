@@ -98,6 +98,28 @@ fn reg_write(r: Register, val: &str) -> String {
     }
 }
 
+/// Read/write of operand 0 whether register or memory. Memory dests were
+/// read as register 0 and their store dropped ("bad reg write"): setcc
+/// [mem] (pool flag byte in f_40c7a0), shifts/rol [mem], neg/adc [mem],
+/// lock bts [mem], pop [mem] all silently did nothing.
+fn dest_read(insn: &Instruction, image_base: u64) -> String {
+    if insn.op0_kind() == OpKind::Memory {
+        format!("gow_load(cpu, {}, {})", mem_expr(insn, image_base), mem_size(insn))
+    } else {
+        reg_read(reg_at(insn, 0))
+    }
+}
+fn dest_write(insn: &Instruction, image_base: u64, val: &str) -> String {
+    if insn.op0_kind() == OpKind::Memory {
+        format!("gow_store(cpu, {}, {val}, {});", mem_expr(insn, image_base), mem_size(insn))
+    } else {
+        reg_write(reg_at(insn, 0), val)
+    }
+}
+fn dest_bits(insn: &Instruction) -> u32 {
+    if insn.op0_kind() == OpKind::Memory { mem_size(insn) * 8 } else { gpr_width(reg_at(insn, 0)) }
+}
+
 fn gpr_width(r: Register) -> u32 {
     classify(r).map(|(_, w, _)| w).unwrap_or(64)
 }
@@ -883,8 +905,7 @@ fn emit(c: &mut String, insn: &Instruction, image_base: u64, iat: &std::collecti
         }
         set if is_setcc(set) => {
             let cc = cc_const(insn.condition_code());
-            let dst = reg_at(insn, 0);
-            writeln!(c, "  {{ uint64_t _c = gow_test_cc(cpu, {cc}); {} }}", reg_write(dst, "_c"))?;
+            writeln!(c, "  {{ uint64_t _c = gow_test_cc(cpu, {cc}); {} }}", dest_write(insn, image_base, "_c"))?;
             return Ok(false);
         }
         _ => {}
@@ -934,8 +955,7 @@ fn emit(c: &mut String, insn: &Instruction, image_base: u64, iat: &std::collecti
             return Ok(false);
         }
         Pop => {
-            let dst = reg_at(insn, 0);
-            writeln!(c, "  {}", reg_write(dst, "gow_pop64(cpu)"))?;
+            writeln!(c, "  {}", dest_write(insn, image_base, "gow_pop64(cpu)"))?;
             return Ok(false);
         }
         Xchg => {
@@ -1022,30 +1042,27 @@ fn emit(c: &mut String, insn: &Instruction, image_base: u64, iat: &std::collecti
             return Ok(false);
         }
         Neg => {
-            let r = reg_at(insn, 0);
-            let w = gpr_width(r);
-            let a = reg_read(r);
-            writeln!(c, "  {{ uint64_t _a = {a}; uint64_t _r = gow_sub64(cpu, 0, _a, {w}); {} }}", reg_write(r, "_r"))?;
+            let w = dest_bits(insn);
+            let a = dest_read(insn, image_base);
+            writeln!(c, "  {{ uint64_t _a = {a}; uint64_t _r = gow_sub64(cpu, 0, _a, {w}); {} }}", dest_write(insn, image_base, "_r"))?;
             return Ok(false);
         }
         Adc | Sbb => {
-            let r = reg_at(insn, 0);
-            let w = gpr_width(r);
-            let a = reg_read(r);
+            let w = dest_bits(insn);
+            let a = dest_read(insn, image_base);
             let b = operand_read(insn, 1, image_base).unwrap_or_else(|| "0".into());
             let sub = m == Sbb;
             writeln!(c, "  {{ uint64_t _a = {a}; uint64_t _b = {b}; uint64_t _c = (GOW_FLAGS(cpu) & 1);")?;
             if sub {
-                writeln!(c, "     uint64_t _r = gow_sub64(cpu, _a, _b + _c, {w}); {} }}", reg_write(r, "_r"))?;
+                writeln!(c, "     uint64_t _r = gow_sub64(cpu, _a, _b + _c, {w}); {} }}", dest_write(insn, image_base, "_r"))?;
             } else {
-                writeln!(c, "     uint64_t _r = gow_add64(cpu, _a, _b + _c, {w}); {} }}", reg_write(r, "_r"))?;
+                writeln!(c, "     uint64_t _r = gow_add64(cpu, _a, _b + _c, {w}); {} }}", dest_write(insn, image_base, "_r"))?;
             }
             return Ok(false);
         }
         Shl | Sal | Shr | Sar | Rol | Ror => {
-            let r = reg_at(insn, 0);
-            let w = gpr_width(r);
-            let a = reg_read(r);
+            let w = dest_bits(insn);
+            let a = dest_read(insn, image_base);
             let cnt = operand_read(insn, 1, image_base).unwrap_or_else(|| "1".into());
             let op = match m {
                 Shl | Sal => "shl",
@@ -1055,7 +1072,7 @@ fn emit(c: &mut String, insn: &Instruction, image_base: u64, iat: &std::collecti
                 Ror => "ror",
                 _ => "shl",
             };
-            let store = reg_write(r, "_r");
+            let store = dest_write(insn, image_base, "_r");
             let id = shift_id(op);
             let _ = a;
             writeln!(c, "  {{ uint64_t _n = ({cnt}) & 0x3f; uint64_t _a = {a}; uint64_t _r = gow_shift(cpu, _a, _n, {w}, {id}); {store} }}")?;
@@ -1079,12 +1096,11 @@ fn emit(c: &mut String, insn: &Instruction, image_base: u64, iat: &std::collecti
             return Ok(false);
         }
         Bt | Bts | Btr | Btc => {
-            let r = reg_at(insn, 0);
-            let w = gpr_width(r);
-            let a = reg_read(r);
+            let w = dest_bits(insn);
+            let a = dest_read(insn, image_base);
             let idx = operand_read(insn, 1, image_base).unwrap_or_else(|| "0".into());
             let op = match m { Bt => 0, Bts => 1, Btr => 2, Btc => 3, _ => 0 };
-            let store = reg_write(r, "_r");
+            let store = if m == Bt { String::new() } else { dest_write(insn, image_base, "_r") };
             writeln!(c, "  {{ uint64_t _a = {a}; uint64_t _i = ({idx}) & 0x3f; uint64_t _r = gow_bt(cpu, _a, _i, {w}, {op}); {store} }}")?;
             return Ok(false);
         }
@@ -1771,6 +1787,29 @@ mod tests {
         assert_eq!(cc_const(ConditionCode::l), 12);  // JL
         assert_eq!(cc_const(ConditionCode::ge), 13); // JGE
         assert_eq!(cc_const(ConditionCode::g), 15);  // JG
+    }
+
+    #[test]
+    fn memory_dest_stores_are_emitted() {
+        // sete byte [rsp+0x70] (pool flag in f_40c7a0), shl dword [rcx],1,
+        // neg dword [rcx], lock bts dword [rcx],0: the store used to be
+        // dropped as a "bad reg write", silently corrupting guest state.
+        for bytes in [
+            &[0x0f, 0x94, 0x44, 0x24, 0x70][..],
+            &[0xd1, 0x21][..],
+            &[0xf7, 0x19][..],
+            &[0xf0, 0x0f, 0xba, 0x29, 0x00][..],
+        ] {
+            let mut dec = Decoder::with_ip(64, bytes, 0x140001000, DecoderOptions::NONE);
+            let insn = dec.decode();
+            let mut c = String::new();
+            let mut unimpl = BTreeSet::new();
+            let mut un = 0u64;
+            emit(&mut c, &insn, 0x140000000, &Default::default(), &BTreeSet::new(),
+                 0x1000, 0x2000, &BTreeSet::new(), &mut unimpl, &mut un).unwrap();
+            assert!(c.contains("gow_store"), "{bytes:02x?} -> {c}");
+            assert!(!c.contains("bad reg write"), "{bytes:02x?} -> {c}");
+        }
     }
 
     #[test]
