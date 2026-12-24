@@ -1603,6 +1603,9 @@ pub unsafe extern "C" fn gow_trace_enter(cpu: *mut GowCpu, rva: u32) {
             crate::glog!("[gow.asset] HERO f_{rva:x} rcx=0x{:x} [rcx]=0x{:x} rdx=0x{:x} r8=0x{:x} vt88=0x{:x} cur=0x{:x} trace={}",
                 c.gpr.rcx, rd(c.gpr.rcx), c.gpr.rdx, c.gpr.r8,
                 rd(rd(c.gpr.rcx) + 0x88), rd(c.gpr.rcx + 0x3320), format_trace(c));
+            crate::glog!("[gow.asset] HERO stack=[0x{:x} 0x{:x} 0x{:x} 0x{:x} 0x{:x}] reg=[0x{:x} 0x{:x} 0x{:x} 0x{:x} 0x{:x} 0x{:x}]",
+                rd(c.gpr.rcx+0x3220), rd(c.gpr.rcx+0x3228), rd(c.gpr.rcx+0x3230), rd(c.gpr.rcx+0x3238), rd(c.gpr.rcx+0x3240),
+                rd(c.gpr.rcx+0x3330), rd(c.gpr.rcx+0x3338), rd(c.gpr.rcx+0x3340), rd(c.gpr.rcx+0x3348), rd(c.gpr.rcx+0x3350), rd(c.gpr.rcx+0x3358));
         }
     }
     if (rva == 0x4f8cf0 || rva == 0x423100 || rva == 0x60eda0 || rva == 0x60d8b0 || rva == 0xc3390
