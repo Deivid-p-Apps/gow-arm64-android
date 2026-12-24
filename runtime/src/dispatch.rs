@@ -1749,7 +1749,8 @@ pub unsafe extern "C" fn gow_trace_enter(cpu: *mut GowCpu, rva: u32) {
     // Log register/placeholder-create entries deduped by parent hash, and
     // every lookup of the entityZone02 hash, with caller + call ring.
     if (rva == 0x60ecb0 || rva == 0x60dd80 || rva == 0x423100 || rva == 0x60eda0
-        || rva == 0x60d4b0 || rva == 0x672890 || rva == 0x423190 || rva == 0x673d00)
+        || rva == 0x60d4b0 || rva == 0x672890 || rva == 0x423190 || rva == 0x673d00 || rva == 0x4e90a0
+        || rva == 0x468880 || rva == 0x4f1e90 || rva == 0x4ef500 || rva == 0x4b45b0 || rva == 0x787dc0)
         && std::env::var_os("GOW_INSTTRACE").is_some()
     {
         let rd = |a: u64| -> u64 { if plausible_mem(a, 8) { *(a as *const u64) } else { 0 } };
@@ -1767,7 +1768,39 @@ pub unsafe extern "C" fn gow_trace_enter(cpu: *mut GowCpu, rva: u32) {
             s
         };
         const EZ: u64 = 0xea764e493c4c5990;
-        if rva == 0x673d00 {
+        if rva == 0x468880 || rva == 0x4f1e90 || rva == 0x4ef500 || rva == 0x4b45b0 || rva == 0x787dc0 {
+            // Level GO map: staging in f_4ef500 (name at inst+0x38, key =
+            // hash(name+2)), map built by f_4b45b0, Lua lookup f_787dc0.
+            static CNT: OnceLock<Mutex<std::collections::HashMap<u32, u64>>> = OnceLock::new();
+            let cnt = CNT.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
+            let n = { let mut m = cnt.lock().unwrap(); let e = m.entry(rva).or_insert(0); *e += 1; *e };
+            if rva == 0x787dc0 {
+                crate::glog!("[gow.inst] lua-lookup #{n} level=0x{:x} name={:?} mapcount={} keys=0x{:x} vals=0x{:x} ra=0x{ra:x}",
+                    c.gpr.rcx, cstr(c.gpr.rdx), rd4(c.gpr.rcx + 0x2d8), rd(c.gpr.rcx + 0x2e0), rd(c.gpr.rcx + 0x2e8));
+            } else if rva == 0x4b45b0 {
+                crate::glog!("[gow.inst] map-build #{n} wad=0x{:x} staging_count={} cur_wad=0x{:x} old_mapcount={} ra=0x{ra:x} trace={}",
+                    c.gpr.rcx, rd4(0x142018970), rd(0x142018928), rd4(c.gpr.rcx + 0x2d8), format_trace(c));
+            } else {
+                // name candidates: inst+0x38 (f_4ef500/f_4f1e90 rcx=inst?),
+                // desc+0x30 (f_468880 rdx=desc, inst=desc-8)
+                let nm = if rva == 0x468880 { cstr(c.gpr.rdx + 0x30) } else { cstr(c.gpr.rcx + 0x38) };
+                if nm.to_ascii_lowercase().contains("entityzone") || n % 2000 == 0 {
+                    crate::glog!("[gow.inst] f_{rva:x} #{n} rcx=0x{:x} rdx=0x{:x} r8=0x{:x} name={nm:?} dword0=0x{:x} ctxwin={} staging={} cur_wad=0x{:x} ra=0x{ra:x} trace={}",
+                        c.gpr.rcx, c.gpr.rdx, c.gpr.r8,
+                        rd4(if rva == 0x468880 { c.gpr.rdx } else { c.gpr.rcx + 8 }),
+                        rd4(0x1422a98b4), rd4(0x142018970), rd(0x142018928), format_trace(c));
+                }
+            }
+        } else if rva == 0x4e90a0 {
+            if cstr(c.gpr.rcx + 0x18).to_ascii_lowercase().contains("entityzone") {
+                crate::glog!("[gow.inst] godesc record=0x{:x} name={:?} flags=0x{:x} dword4=0x{:x} tmpl=0x{:x} tmpl_byte={} scope_depth={} trace={}",
+                    c.gpr.rcx, cstr(c.gpr.rcx + 0x18),
+                    if plausible_mem(c.gpr.rcx + 2, 2) { *((c.gpr.rcx + 2) as *const u16) } else { 0 },
+                    rd4(c.gpr.rcx + 4), c.gpr.rdx,
+                    if plausible_mem(c.gpr.rdx, 1) { *(c.gpr.rdx as *const u8) } else { 0 },
+                    rd4(0x14123bfbc), format_trace(c));
+            }
+        } else if rva == 0x673d00 {
             // Level tick: manifest placeholder loop is time-sliced; flag
             // 0x1000 at [bf0+0x20] can advance state past unfinished loop.
             static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
@@ -1777,6 +1810,18 @@ pub unsafe extern "C" fn gow_trace_enter(cpu: *mut GowCpu, rva: u32) {
                 crate::glog!("[gow.inst] leveltick sub={} bf0=0x{bf0:x} bf0flags=0x{:x} manifest=0x{:x} mancount={} idx71c={} idx728={} scope_depth={}",
                     rd4(0x142d438f4), rd4(bf0 + 0x20), rd(0x14506c720),
                     rd4(rd(0x14506c720) + 8), rd4(0x14506c71c), rd4(0x14506c728), rd4(0x14123bfbc));
+                if rd4(0x142d438f4) == 8 {
+                    for ty in 0..4u64 {
+                        let mgr = rd(0x14123b5d0 + ty * 8);
+                        let vt = rd(mgr);
+                        crate::glog!("[gow.inst] manager[{ty}]=0x{mgr:x} vt=0x{vt:x} slots20=0x{:x} 28=0x{:x} 30=0x{:x} 38=0x{:x} 48=0x{:x} 58=0x{:x} 60=0x{:x} 88=0x{:x} 90=0x{:x}",
+                            rd(vt+0x20).wrapping_sub(0x140000000), rd(vt+0x28).wrapping_sub(0x140000000),
+                            rd(vt+0x30).wrapping_sub(0x140000000), rd(vt+0x38).wrapping_sub(0x140000000),
+                            rd(vt+0x48).wrapping_sub(0x140000000), rd(vt+0x58).wrapping_sub(0x140000000),
+                            rd(vt+0x60).wrapping_sub(0x140000000), rd(vt+0x88).wrapping_sub(0x140000000),
+                            rd(vt+0x90).wrapping_sub(0x140000000));
+                    }
+                }
             }
         } else if rva == 0x423100 || rva == 0x423190 || rva == 0x60eda0 {
             // f_423100(rcx=hash); f_423190(rcx=name); f_60eda0(rcx=desc)
@@ -1801,13 +1846,17 @@ pub unsafe extern "C" fn gow_trace_enter(cpu: *mut GowCpu, rva: u32) {
             let ent = c.gpr.rcx;
             let parent_hash = rd(ent + 0x30);
             let seen = SEEN.get_or_init(|| Mutex::new(std::collections::HashSet::new()));
-            let fresh = seen.lock().unwrap().insert((rva, parent_hash ^ rd(ent + 0x58)));
+            // Dedup by desc name: f_60dd80 desc is rdx, f_60ecb0 desc is [ent+0x30].
+            let dname = if rva == 0x60dd80 { cstr(c.gpr.rdx + 0x18) } else { cstr(parent_hash + 0x18) };
+            let mut nh = 0u64;
+            for b in dname.bytes() { nh = nh.wrapping_mul(0x100000001b3) ^ b as u64; }
+            let fresh = seen.lock().unwrap().insert((rva, nh));
             if fresh || total % 5000 == 0 {
                 crate::glog!("[gow.inst] #{} f_{rva:x} rcx=0x{:x} rdx=0x{:x} r8=0x{:x} r9=0x{:x} ra=0x{ra:x} scope_depth={} ent_q=[0x{:x} 0x{:x} 0x{:x} 0x{:x} 0x{:x} 0x{:x} 0x{:x} 0x{:x} 0x{:x} 0x{:x} 0x{:x} 0x{:x}] name18={:?} name20={:?} rdxname18={:?} trace={}",
                     total, c.gpr.rcx, c.gpr.rdx, c.gpr.r8, c.gpr.r9, rd4(0x14123bfbc),
                     rd(ent), rd(ent+8), rd(ent+0x10), rd(ent+0x18), rd(ent+0x20), rd(ent+0x28),
                     rd(ent+0x30), rd(ent+0x38), rd(ent+0x40), rd(ent+0x48), rd(ent+0x50), rd(ent+0x58),
-                    cstr(ent + 0x18), cstr(ent + 0x20), cstr(rd(ent + 0x30) + 0x18), format_trace(c));
+                    cstr(ent + 0x18), cstr(ent + 0x20), dname, format_trace(c));
             }
         }
     }
