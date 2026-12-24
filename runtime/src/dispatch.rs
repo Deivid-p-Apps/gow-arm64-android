@@ -1584,7 +1584,7 @@ pub unsafe extern "C" fn gow_trace_enter(cpu: *mut GowCpu, rva: u32) {
     c.call_trace_pos = c.call_trace_pos.wrapping_add(1);
     if (rva == 0x4f8cf0 || rva == 0x423100 || rva == 0x60eda0 || rva == 0x60d8b0 || rva == 0xc3390
         || rva == 0x672890 || rva == 0x672720 || rva == 0x60dd80 || rva == 0x60ecb0
-        || rva == 0x60d9e0 || rva == 0x41f830 || rva == 0x431b90 || rva == 0x4b45b0
+        || rva == 0x60d9e0 || rva == 0x431b90 || rva == 0x4b45b0
         || rva == 0x672790 || rva == 0x672290 || rva == 0x60e0b0)
         && std::env::var_os("GOW_ASSETTRACE").is_some() {
         // Asset lookup by name-hash (f_6f1fa6 call site): returning null
@@ -1596,7 +1596,7 @@ pub unsafe extern "C" fn gow_trace_enter(cpu: *mut GowCpu, rva: u32) {
         // zero the hash, f_60ecb0 registers entities (silent drop if the
         // parent placeholder is missing).
         static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4000 {
+        if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 30000 {
             let ra = if plausible_mem(c.gpr.rsp, 8) { *(c.gpr.rsp as *const u64) } else { 0 };
             let rd = |a: u64| -> u64 { if plausible_mem(a, 8) { *(a as *const u64) } else { 0 } };
             crate::glog!("[gow.asset] f_{rva:x} rcx=0x{:x} rdx=0x{:x} r8=0x{:x} r9=0x{:x} ra=0x{:x} g_b680=0x{:x} g_bfbc=0x{:x} trace={}",
