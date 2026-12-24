@@ -1639,7 +1639,13 @@ pub unsafe extern "C" fn gow_trace_enter(cpu: *mut GowCpu, rva: u32) {
                 crate::glog!("[gow.asset]   wad=0x{:x} name={s:?} [wad+0x50]=0x{:x}",
                     c.gpr.rcx, rd(c.gpr.rcx + 0x50));
             }
-            if rva == 0x60d8b0 && (c.gpr.rdx == 0x5782_715a_9f6d_e3c8 || c.gpr.rdx == 0) {
+            if rva == 0x60eda0 || rva == 0x60dd80 || rva == 0x60e0b0 {
+                let d = if rva == 0x60eda0 { c.gpr.rcx } else { c.gpr.rdx };
+                crate::glog!("[gow.asset]   desc=0x{d:x} q=[0x{:x} 0x{:x} 0x{:x} 0x{:x} 0x{:x} 0x{:x}] byte0=0x{:x}",
+                    rd(d), rd(d+8), rd(d+0x10), rd(d+0x18), rd(d+0x20), rd(d+0x28),
+                    if plausible_mem(d,1) { *(d as *const u8) } else { 0 });
+            }
+            if rva == 0x60d8b0 {
                 // Dump the tree the failing lookup walks: placeholder
                 // hashes in node+0x3f0 list and child slots node+0x88.
                 let node = c.gpr.rcx;
