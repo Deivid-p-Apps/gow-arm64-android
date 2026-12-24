@@ -418,6 +418,33 @@ pub unsafe fn call(cpu: *mut GowCpu, func: &str) -> bool {
             }
             0
         }
+        "bsearch" | "bsearch_s" => {
+            // bsearch(key, base, num, size, compar): compar is the 5th arg
+            // (stack rsp+0x28). Was unimplemented -> NULL for every lookup
+            // (174 calls during Hero wad parse), so sorted-table lookups
+            // silently failed. bsearch_s adds context as 6th arg and the
+            // comparator takes (context, key, elem).
+            let (key, base, num, size) = (a0, a1, a2 as usize, a3 as usize);
+            let cmp = stack_qword(c.gpr.rsp, 0x28);
+            let ctx = stack_qword(c.gpr.rsp, 0x30);
+            let mut found = 0u64;
+            if size != 0 && num != 0 && cmp != 0
+                && plausible_mem(base, num.saturating_mul(size) as u64)
+            {
+                let secure = func == "bsearch_s";
+                if let Some(mid) = bsearch_index(num, |mid| {
+                    let elem = base + (mid * size) as u64;
+                    if secure {
+                        call_guest_i64_3(cpu, cmp, ctx, key, elem)
+                    } else {
+                        call_guest_i64(cpu, cmp, key, elem)
+                    }
+                }) {
+                    found = base + (mid * size) as u64;
+                }
+            }
+            found
+        }
         "_Mtx_init_in_situ" | "_Mtx_destroy_in_situ" => 0,
         "_Mtx_lock" | "_Mtx_unlock" => 0,
         "_Mtx_init" | "_Mtx_destroy" => 0,
@@ -625,6 +652,37 @@ unsafe fn call_guest_i64(cpu: *mut GowCpu, va: u64, a: u64, b: u64) -> i64 {
     let r = c.gpr.rax as i64;
     c.gpr = save;
     r
+}
+
+/// Three-arg variant for bsearch_s's comparator (context, key, elem).
+unsafe fn call_guest_i64_3(cpu: *mut GowCpu, va: u64, a: u64, b: u64, d: u64) -> i64 {
+    if va == 0 { return 0; }
+    let c = &mut *cpu;
+    if va < c.image_base || va >= c.image_base + c.image_size { return 0; }
+    let rva = (va - c.image_base) as u32;
+    let save = c.gpr;
+    c.gpr.rcx = a;
+    c.gpr.rdx = b;
+    c.gpr.r8 = d;
+    crate::dispatch::gow_run(cpu, rva);
+    let r = c.gpr.rax as i64;
+    c.gpr = save;
+    r
+}
+
+/// Binary search over `num` sorted elements; `cmp(mid)` compares the key
+/// against element `mid` (<0 key before, 0 equal, >0 key after).
+fn bsearch_index(num: usize, mut cmp: impl FnMut(usize) -> i64) -> Option<usize> {
+    let (mut lo, mut hi) = (0usize, num);
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        match cmp(mid) {
+            0 => return Some(mid),
+            r if r < 0 => hi = mid,
+            _ => lo = mid + 1,
+        }
+    }
+    None
 }
 
 fn swap_bytes(a: u64, b: u64, n: usize) {
@@ -881,6 +939,17 @@ mod printf_tests {
             &|_| String::new(),
         );
         assert_eq!(out, "C:\\game\\exec\\configuration.pcpath");
+    }
+
+    #[test]
+    fn bsearch_finds_and_misses() {
+        // The unimplemented stub returned NULL for every lookup.
+        let table = [3i64, 7, 11, 19, 42, 100];
+        for (i, &v) in table.iter().enumerate() {
+            assert_eq!(super::bsearch_index(table.len(), |m| (v > table[m]) as i64 - (v < table[m]) as i64), Some(i));
+        }
+        assert_eq!(super::bsearch_index(table.len(), |m| (8 > table[m]) as i64 - (8 < table[m]) as i64), None);
+        assert_eq!(super::bsearch_index(0, |_| 0), None);
     }
 
     #[test]
