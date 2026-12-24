@@ -1597,7 +1597,7 @@ pub unsafe extern "C" fn gow_trace_enter(cpu: *mut GowCpu, rva: u32) {
     if (rva == 0x4f8cf0 || rva == 0x423100 || rva == 0x60eda0 || rva == 0x60d8b0 || rva == 0xc3390
         || rva == 0x672890 || rva == 0x672720 || rva == 0x60dd80 || rva == 0x60ecb0
         || rva == 0x60d9e0 || rva == 0x431b90 || rva == 0x4b45b0
-        || rva == 0x672790 || rva == 0x672290 || rva == 0x60e0b0)
+        || rva == 0x672790 || rva == 0x672290 || rva == 0x60e0b0 || rva == 0x60e4b0 || rva == 0x60e5a0)
         && std::env::var_os("GOW_ASSETTRACE").is_some() {
         // Asset lookup by name-hash (f_6f1fa6 call site): returning null
         // makes the caller deref word[6] and MISSCALL, then the main fence
@@ -1650,6 +1650,13 @@ pub unsafe extern "C" fn gow_trace_enter(cpu: *mut GowCpu, rva: u32) {
                 }
                 crate::glog!("[gow.asset]   wad=0x{:x} name={s:?} [wad+0x50]=0x{:x}",
                     c.gpr.rcx, rd(c.gpr.rcx + 0x50));
+            }
+            if rva == 0x60e5a0 || rva == 0x60e4b0 {
+                let d = c.gpr.rcx;
+                crate::glog!("[gow.asset]   inst/place=0x{d:x} q=[0x{:x} 0x{:x} 0x{:x} 0x{:x}] byte8=0x{:x} bytec=0x{:x}",
+                    rd(d), rd(d+8), rd(d+0x10), rd(d+0x18),
+                    if plausible_mem(d+8,1) { *((d+8) as *const u8) } else { 0 },
+                    if plausible_mem(d+0xc,1) { *((d+0xc) as *const u8) } else { 0 });
             }
             if rva == 0x60eda0 || rva == 0x60dd80 || rva == 0x60e0b0 {
                 let d = if rva == 0x60eda0 { c.gpr.rcx } else { c.gpr.rdx };
