@@ -1624,6 +1624,36 @@ pub unsafe extern "C" fn gow_trace_enter(cpu: *mut GowCpu, rva: u32) {
                 rd(0x14506c720), rd4(rd(0x14506c720) + 8));
         }
     }
+    // Wad connect trace: desc registration happens in per-asset connect
+    // (vtbl+0x90 via f_4a87a0) with wad desc map pushed as scope by
+    // f_4b8540. Log chunk/asset counts, deps, and BST inserts of interest.
+    if (rva == 0x4b8540 || rva == 0x4a87a0 || rva == 0xcf8e10 || rva == 0x43db50)
+        && std::env::var_os("GOW_GOTRACE").is_some()
+    {
+        let rd = |a: u64| -> u64 { if plausible_mem(a, 8) { *(a as *const u64) } else { 0 } };
+        let rd4 = |a: u64| -> u64 { if plausible_mem(a, 4) { *(a as *const u32) as u64 } else { 0 } };
+        if rva == 0x4b8540 {
+            // rdx = wad+8; map at [rdx+0x70], chunks [wad+0x48]=[rdx+0x40],
+            // deps [wad+0x88..+0x288] = [rdx+0x80..]
+            let w8 = c.gpr.rdx;
+            let deps = (0..64).filter(|&i| rd(w8 + 0x80 + i * 8) != 0).count();
+            crate::glog!("[gow.connect] f_4b8540 wad8=0x{w8:x} type={} map=0x{:x} chunks=0x{:x} deps_nonnull={deps} scope_depth={}",
+                if plausible_mem(w8, 1) { *(w8 as *const u8) } else { 0 },
+                rd(w8 + 0x70), rd(w8 + 0x40), rd4(0x1423bfbc));
+        } else if rva == 0x4a87a0 {
+            crate::glog!("[gow.connect] f_4a87a0 rcx=0x{:x} rdx=0x{:x} [rcx]=0x{:x} [rdx]=0x{:x}",
+                c.gpr.rcx, c.gpr.rdx, rd(c.gpr.rcx), rd(c.gpr.rdx));
+        } else {
+            // BST insert: log only entityZone02 / manifest hashes.
+            // f_cf8e10(container+8, value, hash); f_43db50(container, name, value).
+            let hit = |v: u64| v == 0xea764e493c4c5990 || v == 0xba56ddc10047567c
+                || v == 0x159ad64e2ca2ec6b || v == 0xf6560c1be813e8c9;
+            if hit(c.gpr.rdx) || hit(c.gpr.r8) {
+                crate::glog!("[gow.connect] insert f_{rva:x} rcx=0x{:x} rdx=0x{:x} r8=0x{:x}",
+                    c.gpr.rcx, c.gpr.rdx, c.gpr.r8);
+            }
+        }
+    }
     // GO registry trace (For100_River entityZone02 Lua abort): log every
     // placeholder create / entity register / name lookup / wad final step
     // with hashes so a missing GO can be followed through connect phase.
