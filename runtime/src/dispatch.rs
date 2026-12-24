@@ -3051,14 +3051,19 @@ pub unsafe extern "C" fn gow_xmm_movd_reg(cpu: *mut GowCpu, dst: i32, src: i32, 
     else { c.xmm[dst as usize].0[0] = (c.xmm[dst as usize].0[0] & 0xffff_ffff_0000_0000) | (c.xmm[src as usize].0[0] & 0xffff_ffff); }
 }
 
+fn movmsk_ps(v: [u64; 2]) -> u64 {
+    // MOVMSKPS: sign bits of all four f32 lanes. The old 2-lane version
+    // could never return 0xf, so `cmp eax,0xf` guards (e.g. the radius
+    // bypass in f_156370) always fell through to the distance path.
+    let lanes = lanes32!(v);
+    let mut m = 0u64;
+    for i in 0..4 { if lanes[i] & 0x8000_0000 != 0 { m |= 1 << i; } }
+    m
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn gow_xmm_movmsk_val(cpu: *mut GowCpu, src: i32) -> u64 {
-    let c = &*cpu;
-    let v = c.xmm[src as usize].0[0];
-    let lanes = [v as u32, (v>>32) as u32];
-    let mut m = 0u64;
-    for i in 0..2 { if lanes[i] & 0x8000_0000 != 0 { m |= 1 << i; } }
-    m
+    movmsk_ps((*cpu).xmm[src as usize].0)
 }
 
 #[no_mangle]
@@ -3360,6 +3365,17 @@ mod jmp_stub_tests {
         assert_eq!(super::com_stack_arg_offset(4), 0x28);
         assert_eq!(super::com_stack_arg_offset(5), 0x30);
         assert_eq!(super::com_stack_arg_offset(7), 0x40);
+    }
+
+    #[test]
+    fn movmsk_ps_reads_all_four_lanes() {
+        // Regression: 2-lane movmsk never returned 0xf, breaking the
+        // cmpltps/movmskps/cmp 0xf radius bypass in f_156370 (entityZone02
+        // Lua lookup rejected despite radius2 = -1 splat).
+        assert_eq!(super::movmsk_ps([0xbf80_0000_bf80_0000, 0xbf80_0000_bf80_0000]), 0xf);
+        assert_eq!(super::movmsk_ps([0x8000_0000_0000_0000, 0]), 0b0010);
+        assert_eq!(super::movmsk_ps([0, 0x8000_0000_0000_0000]), 0b1000);
+        assert_eq!(super::movmsk_ps([0, 0]), 0);
     }
 
     #[test]
