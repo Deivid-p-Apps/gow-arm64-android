@@ -723,7 +723,7 @@ pub unsafe extern "C" fn gow_load(cpu: *mut GowCpu, addr: u64, size: u32) -> u64
             }
         }
     }
-    if !plausible_mem(addr, size as u64) {
+    if !plausible_read(addr, size as u64) {
         // Mirror gow_store: back a page that belongs to (or sits just past) one
         // of our reserves, then read it, so the engine's pool walk does not abort.
         if crate::win32::try_back_page(addr) {
@@ -874,7 +874,7 @@ pub unsafe extern "C" fn gow_load128(cpu: *mut GowCpu, addr: u64, out: *mut u8) 
     // zeros instead of faulting the host. 128-bit loads were the last
     // unvalidated guest-memory path (build #155: `movdqu xmm,[x]` with a
     // corrupted base was a hard SIGSEGV inside the runtime).
-    if !plausible_mem(addr, 16) {
+    if !plausible_read(addr, 16) {
         let c = &*cpu;
         crate::glog!("[gow.badload] load128 addr=0x{addr:x} rva=0x{:x} rsp=0x{:x} rcx=0x{:x} rax=0x{:x}",
             c.rip.wrapping_sub(c.image_base), c.gpr.rsp, c.gpr.rcx, c.gpr.rax);
@@ -1001,7 +1001,23 @@ pub fn plausible_mem(addr: u64, len: u64) -> bool {
     if crate::win32::try_back_page(addr) {
         return true;
     }
-    is_mapped(addr, len)
+    is_mapped(addr, len, true)
+}
+
+/// Readable variant: a COM vtable in a backend .so lives in `.data.rel.ro`
+/// (`r--`), which the writable-only check rejected — the guest read
+/// `[vtable+0]` as 0, MISSCALLed QueryInterface, and (when the vtable
+/// address's low32 was positive) looped forever enumerating adapters from
+/// a null factory. Loads only need readability.
+pub fn plausible_read(addr: u64, len: u64) -> bool {
+    if addr < 0x10000 { return false; }
+    if addr.checked_add(len).is_none() { return false; }
+    if (0x0000_0a00_0000_0000..0x0000_0a00_0001_0000).contains(&addr) { return false; }
+    if addr >> 48 == 0xffff { return false; }
+    if crate::win32::try_back_page(addr) {
+        return true;
+    }
+    is_mapped(addr, len, false)
 }
 
 /// Cached table of writable/readable mappings from /proc/self/maps, with the
@@ -1009,7 +1025,7 @@ pub fn plausible_mem(addr: u64, len: u64) -> bool {
 /// `0xb400_007cfa7c3400` while the kernel maps `0x0000_7cfa7c3400`). A page can
 /// be mapped but PROT_NONE (a guard page), which mincore reports as present but
 /// a `str` there still faults — so permission matters, not just presence.
-fn is_mapped(addr: u64, len: u64) -> bool {
+fn is_mapped(addr: u64, len: u64, write: bool) -> bool {
     // Trust any address inside a block WE allocated (the arena, a VirtualAlloc,
     // a guest TLS/heap block): those are mapped by construction, and
     // /proc/self/maps on Android/MTE splits them with PROT_NONE guard granule
@@ -1025,18 +1041,26 @@ fn is_mapped(addr: u64, len: u64) -> bool {
     // since (thread exit frees its stack) and the store then segfaults
     // the host (WideCharToMultiByte after Present). Refresh first when
     // the cache is older than the refresh throttle.
-    refresh_maps();
+    refresh_maps(false);
+    let contains = |g: &Vec<(u64, u64, bool)>| {
+        g.iter().any(|&(lo, hi, w)| a >= lo && b <= hi && (!write || w))
+    };
     {
         let g = mapped_regions().lock().unwrap_or_else(|e| e.into_inner());
-        if g.iter().any(|&(lo, hi)| a >= lo && b <= hi) {
+        if contains(&g) {
             return true;
         }
     }
+    // Miss: the cache may predate a heap growth (D3D11CreateDevice allocates
+    // the device/context/swapchain objects, then the guest immediately
+    // calls through them). Force one refresh past the throttle before
+    // declaring the address unmapped.
+    refresh_maps(true);
     let g = mapped_regions().lock().unwrap_or_else(|e| e.into_inner());
-    let hit = g.iter().find(|&(lo, hi)| a >= *lo && b <= *hi).copied();
+    let hit = g.iter().find(|&&(lo, hi, w)| a >= lo && b <= hi && (!write || w)).copied();
     if std::env::var_os("GOW_MEMTRACE").is_some() {
         match hit {
-            Some((lo, hi)) => crate::glog!("[gow.memtrace] mapped addr=0x{addr:x} real=0x{a:x} in [0x{lo:x},0x{hi:x})"),
+            Some((lo, hi, _)) => crate::glog!("[gow.memtrace] mapped addr=0x{addr:x} real=0x{a:x} in [0x{lo:x},0x{hi:x})"),
             None => crate::glog!("[gow.memtrace] unmapped addr=0x{addr:x} (real 0x{a:x}) len={len} regions={}", g.len()),
         }
     }
@@ -1046,31 +1070,36 @@ fn is_mapped(addr: u64, len: u64) -> bool {
 /// Reload the writable-region cache from /proc/self/maps (rate-limited: only a
 /// genuine miss triggers it, and at most every 200 ms, so the heap growing at
 /// boot is picked up without a parse per access).
-fn refresh_maps() {
+fn refresh_maps(force: bool) {
     use std::sync::atomic::{AtomicU64, Ordering};
     static LAST: AtomicU64 = AtomicU64::new(0);
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0);
-    if now.saturating_sub(LAST.load(Ordering::Relaxed)) < 200 {
+    // Forced refreshes (on a miss) get a much shorter throttle so a
+    // badload loop cannot turn into a /proc parse storm.
+    let throttle = if force { 20 } else { 200 };
+    if now.saturating_sub(LAST.load(Ordering::Relaxed)) < throttle {
         return;
     }
     LAST.store(now, Ordering::Relaxed);
     let Ok(maps) = std::fs::read_to_string("/proc/self/maps") else { return };
-    let mut regions: Vec<(u64, u64)> = Vec::with_capacity(512);
+    let mut regions: Vec<(u64, u64, bool)> = Vec::with_capacity(512);
     for line in maps.lines() {
         // "<start>-<end> <perms> <off> <dev> <inode> <path>"
         let mut it = line.split_whitespace();
         let (Some(range), Some(perms)) = (it.next(), it.next()) else { continue };
-        // Only regions the guest may write (heap/stack/anon/data). A PROT_NONE
-        // guard page (---p) or an execute-only/text page is not writable.
-        if !perms.starts_with("rw") {
+        // Cache readable regions with a writable flag: loads may read
+        // .data.rel.ro vtables (r--), stores still require rw. A PROT_NONE
+        // guard page (---p) is neither.
+        if !perms.starts_with('r') {
             continue;
         }
+        let writable = perms.starts_with("rw");
         let Some((lo, hi)) = range.split_once('-') else { continue };
         if let (Ok(lo), Ok(hi)) = (u64::from_str_radix(lo, 16), u64::from_str_radix(hi, 16)) {
-            regions.push((lo, hi));
+            regions.push((lo, hi, writable));
         }
     }
     let g = mapped_regions();
@@ -1078,8 +1107,8 @@ fn refresh_maps() {
     *g = regions;
 }
 
-fn mapped_regions() -> &'static std::sync::Mutex<Vec<(u64, u64)>> {
-    static R: std::sync::OnceLock<std::sync::Mutex<Vec<(u64, u64)>>> = std::sync::OnceLock::new();
+fn mapped_regions() -> &'static std::sync::Mutex<Vec<(u64, u64, bool)>> {
+    static R: std::sync::OnceLock<std::sync::Mutex<Vec<(u64, u64, bool)>>> = std::sync::OnceLock::new();
     R.get_or_init(|| std::sync::Mutex::new(Vec::new()))
 }
 
@@ -1362,6 +1391,12 @@ pub unsafe extern "C" fn gow_call_ptr(cpu: *mut GowCpu, target_va: u64) {
                 target_va.wrapping_sub(c.image_base),
                 c.rip.wrapping_sub(c.image_base));
         }
+        // A call through a null/dead vtable slot must not look like S_OK:
+        // rax still held the vtable pointer (often 0), so the guest's
+        // `test eax,eax; jns` took the success path and looped forever
+        // enumerating adapters from a null factory (runs 159/160/162).
+        // E_FAIL lets its own error handling run.
+        c.gpr.rax = 0x8000_4005;
         c.next_rva = STOP_RVA;
     }
 }
@@ -1433,6 +1468,7 @@ pub unsafe extern "C" fn gow_call_indirect(cpu: *mut GowCpu, target_va: u64) {
                 target_va.wrapping_sub(c.image_base),
                 c.rip.wrapping_sub(c.image_base));
         }
+        c.gpr.rax = 0x8000_4005; // E_FAIL, not S_OK (see above)
         c.next_rva = STOP_RVA;
     }
 }

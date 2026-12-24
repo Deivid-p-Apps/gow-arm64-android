@@ -1695,6 +1695,9 @@ impl ImportResolver {
                         crate::glog!("[gow.gfx] call {dll}!{func}");
                         let r = crate::graphics::GraphicsBridge::call_addr_raw(addr, cpu);
                         crate::glog!("[gow.gfx] {func} -> 0x{r:x}");
+                        if func == "CreateDXGIFactory1" && okp(a1, 8) {
+                            crate::glog!("[gow.gfx] ppFactory=0x{:x}", *(a1 as *const u64));
+                        }
                         c.gpr.rax = r;
                         true
                     }
