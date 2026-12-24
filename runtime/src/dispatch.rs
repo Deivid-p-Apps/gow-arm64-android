@@ -1600,9 +1600,9 @@ pub unsafe extern "C" fn gow_trace_enter(cpu: *mut GowCpu, rva: u32) {
         let rd = |a: u64| -> u64 { if plausible_mem(a, 8) { *(a as *const u64) } else { 0 } };
         // only goHeroA00 descriptor (hash at desc+0x18)
         if rd(c.gpr.rdx + 0x18) == 0x5782715a9f6de3c8 {
-            crate::glog!("[gow.asset] HERO f_{rva:x} rcx=0x{:x} [rcx]=0x{:x} rdx=0x{:x} r8=0x{:x} vt88=0x{:x} trace={}",
+            crate::glog!("[gow.asset] HERO f_{rva:x} rcx=0x{:x} [rcx]=0x{:x} rdx=0x{:x} r8=0x{:x} vt88=0x{:x} cur=0x{:x} trace={}",
                 c.gpr.rcx, rd(c.gpr.rcx), c.gpr.rdx, c.gpr.r8,
-                rd(rd(c.gpr.rcx) + 0x88), format_trace(c));
+                rd(rd(c.gpr.rcx) + 0x88), rd(c.gpr.rcx + 0x3320), format_trace(c));
         }
     }
     if (rva == 0x4f8cf0 || rva == 0x423100 || rva == 0x60eda0 || rva == 0x60d8b0 || rva == 0xc3390
