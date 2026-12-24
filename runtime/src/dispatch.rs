@@ -1564,16 +1564,20 @@ pub unsafe extern "C" fn gow_trace_enter(cpu: *mut GowCpu, rva: u32) {
     let i = (c.call_trace_pos & 31) as usize;
     c.call_trace[i] = rva;
     c.call_trace_pos = c.call_trace_pos.wrapping_add(1);
-    if rva == 0x4f8cf0 && std::env::var_os("GOW_ASSETTRACE").is_some() {
+    if (rva == 0x4f8cf0 || rva == 0x423100 || rva == 0x60eda0 || rva == 0x60d8b0 || rva == 0xc3390)
+        && std::env::var_os("GOW_ASSETTRACE").is_some() {
         // Asset lookup by name-hash (f_6f1fa6 call site): returning null
         // makes the caller deref word[6] and MISSCALL, then the main fence
         // never completes (run170 freeze at ~735s). Log hash/args/caller.
         static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4000 {
             let ra = if plausible_mem(c.gpr.rsp, 8) { *(c.gpr.rsp as *const u64) } else { 0 };
-            crate::glog!("[gow.asset] lookup rcx=0x{:x} rdx=0x{:x} r8=0x{:x} r9=0x{:x} ra=0x{:x} trace={}",
+            let rd = |a: u64| -> u64 { if plausible_mem(a, 8) { *(a as *const u64) } else { 0 } };
+            crate::glog!("[gow.asset] f_{rva:x} rcx=0x{:x} rdx=0x{:x} r8=0x{:x} r9=0x{:x} ra=0x{:x} g_b680=0x{:x} g_bfbc=0x{:x} trace={}",
                 c.gpr.rcx, c.gpr.rdx, c.gpr.r8, c.gpr.r9,
-                ra.wrapping_sub(c.image_base), format_trace(c));
+                ra.wrapping_sub(c.image_base),
+                rd(c.image_base + 0x123b680), rd(c.image_base + 0x123bfbc),
+                format_trace(c));
         }
     }
     if rva == 0x4f1e90 && std::env::var_os("GOW_STACKWATCH").is_some() {
