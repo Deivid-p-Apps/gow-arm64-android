@@ -20,7 +20,11 @@ use std::sync::{Arc, Condvar, Mutex};
 pub struct SyncObjects {
     next: AtomicU64,
     mutexes: Mutex<HashMap<u64, Arc<Mutex<()>>>>,
-    events: Mutex<HashMap<u64, Arc<(Mutex<bool>, Condvar)>>>,
+    /// (signalled, manual_reset): an auto-reset event is consumed by exactly
+    /// one successful wait (Windows semantics). Ignoring bManualReset left
+    /// the DxRenderThread's mEventAdd signalled forever, so its consumer
+    /// busy-spun a whole core instead of sleeping between commands.
+    events: Mutex<HashMap<u64, Arc<(Mutex<(bool, bool)>, Condvar)>>>,
     /// Counting semaphores (D019): handle -> (count, condvar). A wait
     /// decrements and blocks at zero; a release increments and wakes.
     semas: Mutex<HashMap<u64, Arc<(Mutex<i64>, Condvar)>>>,
@@ -54,9 +58,9 @@ impl SyncObjects {
         self.mutexes.lock().unwrap().insert(id, Arc::new(Mutex::new(())));
         id
     }
-    pub fn create_event(&self, signalled: bool) -> u64 {
+    pub fn create_event(&self, manual_reset: bool, signalled: bool) -> u64 {
         let id = self.next.fetch_add(1, Ordering::Relaxed);
-        self.events.lock().unwrap().insert(id, Arc::new((Mutex::new(signalled), Condvar::new())));
+        self.events.lock().unwrap().insert(id, Arc::new((Mutex::new((signalled, manual_reset)), Condvar::new())));
         id
     }
     /// Create a counting semaphore with `initial` units (D019).
@@ -88,14 +92,27 @@ impl SyncObjects {
     /// SleepConditionVariableCS/SRW: wait until the generation at `addr`
     /// moves or the timeout expires. Returns true when woken, false on
     /// timeout.
+    fn cv_entry(&self, addr: u64) -> Arc<(Mutex<u64>, Condvar)> {
+        let mut m = self.cvs.lock().unwrap();
+        m.entry(addr).or_insert_with(|| Arc::new((Mutex::new(0u64), Condvar::new()))).clone()
+    }
+    /// Current generation at `addr`. cv_wait_release snapshots this BEFORE
+    /// releasing the guest lock: Windows releases-and-sleeps atomically, so
+    /// a Wake issued by whoever grabs the lock next must wake this sleeper.
+    /// Snapshotting after the release lost that wake and an INFINITE sleep
+    /// never returned.
+    pub fn cv_generation(&self, addr: u64) -> u64 {
+        *self.cv_entry(addr).0.lock().unwrap()
+    }
     pub fn cv_wait(&self, addr: u64, timeout_ms: u64) -> bool {
-        let cv = {
-            let mut m = self.cvs.lock().unwrap();
-            m.entry(addr).or_insert_with(|| Arc::new((Mutex::new(0u64), Condvar::new()))).clone()
-        };
+        let mine = self.cv_generation(addr);
+        self.cv_wait_from(addr, mine, timeout_ms)
+    }
+    pub fn cv_wait_from(&self, addr: u64, mine: u64, timeout_ms: u64) -> bool {
+        let cv = self.cv_entry(addr);
         let (lock, cvd) = &*cv;
         let mut g = lock.lock().unwrap();
-        let mine = *g;
+        if *g != mine { return true; }
         if timeout_ms == 0 { return false; }
         if timeout_ms == 0xFFFF_FFFF {
             while *g == mine {
@@ -195,6 +212,9 @@ impl SyncObjects {
     /// SleepConditionVariableCS/SRW with the lock actually released while
     /// sleeping and reacquired before returning (Windows semantics).
     pub fn cv_wait_release(&self, addr: u64, lock_addr: u64, timeout_ms: u64, exclusive: bool) -> bool {
+        // Snapshot the generation while still holding the guest lock, so a
+        // Wake from the next lock owner cannot slip between release and wait.
+        let mine = self.cv_generation(addr);
         // Release all recursion levels, remember to restore.
         let me = current_tid();
         let depth = {
@@ -213,7 +233,7 @@ impl SyncObjects {
             cv.notify_all();
             d
         };
-        let woken = self.cv_wait(addr, timeout_ms);
+        let woken = self.cv_wait_from(addr, mine, timeout_ms);
         self.lock_acquire(lock_addr, exclusive);
         if exclusive && depth > 1 {
             let l = self.guest_lock(lock_addr);
@@ -226,12 +246,13 @@ impl SyncObjects {
     /// and notify. Both use notify_all: a wake-one that races with a new
     /// sleeper is safer over-waking than under-waking.
     pub fn cv_wake(&self, addr: u64, _all: bool) {
-        let cv = self.cvs.lock().unwrap().get(&addr).cloned();
-        if let Some(cv) = cv {
-            let (lock, cvd) = &*cv;
-            *lock.lock().unwrap() += 1;
-            cvd.notify_all();
-        }
+        // Create the entry if missing: dropping the wake entirely meant a
+        // sleeper that registered afterwards waited for a generation move
+        // that had already happened.
+        let cv = self.cv_entry(addr);
+        let (lock, cvd) = &*cv;
+        *lock.lock().unwrap() += 1;
+        cvd.notify_all();
     }
     /// Returns true if the object became signalled (WAIT_OBJECT_0), false on a
     /// zero-timeout wait (WAIT_TIMEOUT).
@@ -275,11 +296,29 @@ impl SyncObjects {
         if let Some(e) = event {
             let (lock, cv) = &*e;
             let mut s = lock.lock().unwrap();
-            if *s { return true; }
-            if timeout_ms == 0 { return false; }
-            let (ns, _) = cv.wait_timeout(s, std::time::Duration::from_millis(timeout_ms)).unwrap();
-            s = ns;
-            return *s;
+            // Loop: spurious wakeups and auto-reset races (another waiter
+            // consumed the signal first) must re-wait, and INFINITE must
+            // not degrade into one 49-day wait_timeout that can return
+            // early as a false timeout.
+            let deadline = if timeout_ms == 0xFFFF_FFFF { None } else {
+                Some(std::time::Instant::now()
+                    + std::time::Duration::from_millis(timeout_ms.min(0xFFFF_FFFE)))
+            };
+            loop {
+                if s.0 {
+                    if !s.1 { s.0 = false; } // auto-reset: consumed
+                    return true;
+                }
+                match deadline {
+                    None => { s = cv.wait(s).unwrap(); }
+                    Some(d) => {
+                        let now = std::time::Instant::now();
+                        if now >= d { return false; }
+                        let (ns, _) = cv.wait_timeout(s, d - now).unwrap();
+                        s = ns;
+                    }
+                }
+            }
         }
         false
     }
@@ -292,17 +331,50 @@ impl SyncObjects {
         }
         let event = self.events.lock().unwrap().get(&handle).cloned();
         if let Some(e) = event {
-            return *e.0.lock().unwrap();
+            return e.0.lock().unwrap().0;
         }
         if self.mutexes.lock().unwrap().contains_key(&handle) {
             return true; // unowned in our model
         }
         false
     }
+    /// Atomically check-and-consume one object for WaitForMultipleObjects:
+    /// semaphore decrements, auto-reset event clears, manual event and
+    /// mutex report signalled without consuming. Returns false (consuming
+    /// nothing) when not signalled. The old poll-only multi-wait never
+    /// consumed, so a released semaphore signalled every later wait.
+    pub fn try_consume(&self, handle: u64) -> bool {
+        let sema = self.semas.lock().unwrap().get(&handle).cloned();
+        if let Some(s) = sema {
+            let mut c = s.0.lock().unwrap();
+            if *c > 0 { *c -= 1; return true; }
+            return false;
+        }
+        let event = self.events.lock().unwrap().get(&handle).cloned();
+        if let Some(e) = event {
+            let mut s = e.0.lock().unwrap();
+            if s.0 {
+                if !s.1 { s.0 = false; }
+                return true;
+            }
+            return false;
+        }
+        self.mutexes.lock().unwrap().contains_key(&handle)
+    }
+    /// Undo a try_consume (wait-all rollback when a later handle raced).
+    pub fn unconsume(&self, handle: u64) {
+        let sema = self.semas.lock().unwrap().get(&handle).cloned();
+        if let Some(s) = sema {
+            *s.0.lock().unwrap() += 1;
+            s.1.notify_all();
+            return;
+        }
+        self.set_event(handle, true);
+    }
     /// Waitable timer = event signalled after a delay. Was unimplemented:
     /// rax residual became the "handle", Wait returned timeout instantly,
     /// and the Async FileIO poll busy-spun millions of cmpxchg/s.
-    pub fn create_waitable_timer(&self) -> u64 { self.create_event(false) }
+    pub fn create_waitable_timer(&self, manual_reset: bool) -> u64 { self.create_event(manual_reset, false) }
     pub fn set_waitable_timer(&self, handle: u64, delay_ms: u64, period_ms: u64) -> bool {
         let event = self.events.lock().unwrap().get(&handle).cloned();
         let Some(e) = event else { return false };
@@ -310,13 +382,13 @@ impl SyncObjects {
             std::thread::sleep(std::time::Duration::from_millis(delay_ms));
             {
                 let (lock, cv) = &*e;
-                *lock.lock().unwrap() = true;
+                lock.lock().unwrap().0 = true;
                 cv.notify_all();
             }
             if period_ms == 0 { break; }
             std::thread::sleep(std::time::Duration::from_millis(period_ms));
             let (lock, _) = &*e;
-            *lock.lock().unwrap() = false;
+            lock.lock().unwrap().0 = false;
         });
         true
     }
@@ -324,7 +396,7 @@ impl SyncObjects {
         let event = self.events.lock().unwrap().get(&handle).cloned();
         if let Some(e) = event {
             let (lock, cv) = &*e;
-            *lock.lock().unwrap() = signalled;
+            lock.lock().unwrap().0 = signalled;
             if signalled { cv.notify_all(); }
         }
     }
@@ -497,6 +569,52 @@ impl Default for ThreadTable {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn auto_reset_event_is_consumed_by_one_wait() {
+        // DxRenderThread creates its events CreateEventA(0,0,0,0): auto-reset.
+        // Treating them as manual-reset left mEventAdd signalled forever and
+        // the render consumer busy-spun a core.
+        let sync = super::SyncObjects::new();
+        let h = sync.create_event(false, false);
+        sync.set_event(h, true);
+        assert!(sync.wait(h, 0));
+        assert!(!sync.wait(h, 0), "second wait must block/timeout: signal consumed");
+        // Manual-reset stays signalled until ResetEvent.
+        let m = sync.create_event(true, true);
+        assert!(sync.wait(m, 0));
+        assert!(sync.wait(m, 0));
+        sync.set_event(m, false);
+        assert!(!sync.wait(m, 0));
+    }
+
+    #[test]
+    fn wait_multiple_consume_semaphore_and_event() {
+        let sync = super::SyncObjects::new();
+        let sem = sync.create_semaphore(1);
+        assert!(sync.try_consume(sem));
+        assert!(!sync.try_consume(sem), "semaphore unit must be consumed");
+        sync.unconsume(sem);
+        assert!(sync.try_consume(sem));
+        let ev = sync.create_event(false, true);
+        assert!(sync.try_consume(ev));
+        assert!(!sync.try_consume(ev));
+    }
+
+    #[test]
+    fn cv_wake_between_release_and_wait_is_not_lost() {
+        // Sleeper holds guest lock, snapshots generation, releases, and the
+        // waker (next lock owner) wakes before the sleeper actually waits.
+        // cv_wait_from with the pre-release snapshot must return at once.
+        let sync = super::SyncObjects::new();
+        let mine = sync.cv_generation(0x1234);
+        sync.cv_wake(0x1234, false);
+        assert!(sync.cv_wait_from(0x1234, mine, 0xFFFF_FFFF));
+        // Wake on an address nobody touched yet is not dropped either.
+        let mine2 = sync.cv_generation(0x5678);
+        sync.cv_wake(0x9999, true);
+        assert!(!sync.cv_wait_from(0x5678, mine2, 10));
+    }
+
     #[test]
     fn waiting_on_semaphore_does_not_block_creating_another() {
         // wait() held the semas map lock across the condvar block (temporary

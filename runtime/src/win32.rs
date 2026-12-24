@@ -1027,7 +1027,7 @@ impl ImportResolver {
             }
             ("kernel32.dll", "UnmapViewOfFile") => { self.files.unmap_view(a0); c.gpr.rax = 1; true }
             ("kernel32.dll", "CreateMutexA") | ("kernel32.dll", "CreateMutexW") => { c.gpr.rax = self.sync.create_mutex(); true }
-            ("kernel32.dll", "CreateEventA") | ("kernel32.dll", "CreateEventW") => { c.gpr.rax = self.sync.create_event(a2 != 0); true }
+            ("kernel32.dll", "CreateEventA") | ("kernel32.dll", "CreateEventW") => { c.gpr.rax = self.sync.create_event(a1 != 0, a2 != 0); true } // (attrs, bManualReset, bInitialState, name)
             ("kernel32.dll", "WaitForSingleObject") => {
                 // Thread handles report completion (D019); sync objects as before.
                 let signalled = if self.threads.is_thread(a0) {
@@ -1059,12 +1059,33 @@ impl ImportResolver {
                     let mut result: u64 = 0x102; // WAIT_TIMEOUT
                     loop {
                         if a2 != 0 {
+                            // Wait-all: only consume once every handle polls
+                            // signalled, rolling back if one raced away, so
+                            // semaphores/auto-reset events are consumed
+                            // exactly like WaitForSingleObject consumes them.
                             if hs.iter().all(|h| self.obj_signalled(*h)) {
-                                result = 0; // WAIT_OBJECT_0
+                                let mut consumed: Vec<u64> = Vec::new();
+                                let mut ok = true;
+                                for h in &hs {
+                                    if self.threads.is_thread(*h) { continue; }
+                                    if self.sync.try_consume(*h) {
+                                        consumed.push(*h);
+                                    } else { ok = false; break; }
+                                }
+                                if ok {
+                                    result = 0; // WAIT_OBJECT_0
+                                } else {
+                                    for h in consumed { self.sync.unconsume(h); }
+                                }
                             }
                         } else {
                             for (i, h) in hs.iter().enumerate() {
-                                if self.obj_signalled(*h) {
+                                let hit = if self.threads.is_thread(*h) {
+                                    self.threads.poll_done(*h)
+                                } else {
+                                    self.sync.try_consume(*h)
+                                };
+                                if hit {
                                     result = i as u64; // WAIT_OBJECT_0 + index
                                     break;
                                 }
@@ -1082,7 +1103,10 @@ impl ImportResolver {
             ("kernel32.dll", "SetEvent") | ("kernel32.dll", "ResetEvent") => { self.sync.set_event(a0, func == "SetEvent"); c.gpr.rax = 1; true }
             ("kernel32.dll", "CreateWaitableTimerA") | ("kernel32.dll", "CreateWaitableTimerW")
             | ("kernel32.dll", "CreateWaitableTimerExA") | ("kernel32.dll", "CreateWaitableTimerExW") => {
-                c.gpr.rax = self.sync.create_waitable_timer();
+                // CreateWaitableTimer(attrs, bManualReset, name); the Ex
+                // form takes dwFlags (1 = MANUAL_RESET) as 3rd argument.
+                let manual = if func.contains("Ex") { a2 & 1 != 0 } else { a1 != 0 };
+                c.gpr.rax = self.sync.create_waitable_timer(manual);
                 true
             }
             ("kernel32.dll", "SetWaitableTimer") | ("kernel32.dll", "SetWaitableTimerEx") => {
