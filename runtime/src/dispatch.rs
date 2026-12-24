@@ -1750,7 +1750,7 @@ pub unsafe extern "C" fn gow_trace_enter(cpu: *mut GowCpu, rva: u32) {
     // every lookup of the entityZone02 hash, with caller + call ring.
     if (rva == 0x60ecb0 || rva == 0x60dd80 || rva == 0x423100 || rva == 0x60eda0
         || rva == 0x60d4b0 || rva == 0x672890 || rva == 0x423190 || rva == 0x673d00 || rva == 0x4e90a0
-        || rva == 0x468880 || rva == 0x4f1e90 || rva == 0x4ef500 || rva == 0x4b45b0 || rva == 0x787dc0)
+        || rva == 0x468880 || rva == 0x4f1e90 || rva == 0x4ef500 || rva == 0x4b45b0 || rva == 0x787dc0 || rva == 0x156370)
         && std::env::var_os("GOW_INSTTRACE").is_some()
     {
         let rd = |a: u64| -> u64 { if plausible_mem(a, 8) { *(a as *const u64) } else { 0 } };
@@ -1768,7 +1768,11 @@ pub unsafe extern "C" fn gow_trace_enter(cpu: *mut GowCpu, rva: u32) {
             s
         };
         const EZ: u64 = 0xea764e493c4c5990;
-        if rva == 0x468880 || rva == 0x4f1e90 || rva == 0x4ef500 || rva == 0x4b45b0 || rva == 0x787dc0 {
+        if rva == 0x156370 {
+            crate::glog!("[gow.inst] filter156370 rcx=0x{:x} rdx=0x{:x} r8=0x{:x} r9=0x{:x} xmm0={:x}/{:x} xmm1={:x}/{:x} ra=0x{ra:x} trace={}",
+                c.gpr.rcx, c.gpr.rdx, c.gpr.r8, c.gpr.r9,
+                c.xmm[0].0[0], c.xmm[0].0[1], c.xmm[1].0[0], c.xmm[1].0[1], format_trace(c));
+        } else if rva == 0x468880 || rva == 0x4f1e90 || rva == 0x4ef500 || rva == 0x4b45b0 || rva == 0x787dc0 {
             // Level GO map: staging in f_4ef500 (name at inst+0x38, key =
             // hash(name+2)), map built by f_4b45b0, Lua lookup f_787dc0.
             static CNT: OnceLock<Mutex<std::collections::HashMap<u32, u64>>> = OnceLock::new();
@@ -1780,14 +1784,17 @@ pub unsafe extern "C" fn gow_trace_enter(cpu: *mut GowCpu, rva: u32) {
                 for i in 0..mc.min(40000) {
                     if rd(keys + i * 8) == 0xea764e493c4c5990 {
                         let obj = rd(vals + i * 8);
-                        found = format!("idx={i} obj=0x{obj:x} active_byte=0x{:x} name={:?}",
+                        found = format!("idx={i} obj=0x{obj:x} active_byte=0x{:x} name={:?} q=[0x{:x} 0x{:x} 0x{:x} 0x{:x} 0x{:x} 0x{:x} 0x{:x} 0x{:x} 0x{:x} 0x{:x}]",
                             if plausible_mem(obj + 0xc, 1) { *((obj + 0xc) as *const u8) } else { 0 },
-                            cstr(rd(obj + 0x38)));
+                            cstr(rd(obj + 0x38)),
+                            rd(obj), rd(obj+8), rd(obj+0x10), rd(obj+0x18), rd(obj+0x20),
+                            rd(obj+0x28), rd(obj+0x30), rd(obj+0x40), rd(obj+0x48), rd(obj+0x50));
                         break;
                     }
                 }
-                crate::glog!("[gow.inst] lua-lookup #{n} level=0x{:x} name={:?} mapcount={mc} keys=0x{keys:x} vals=0x{vals:x} ez={found} ra=0x{ra:x}",
-                    c.gpr.rcx, cstr(c.gpr.rdx));
+                crate::glog!("[gow.inst] lua-lookup #{n} level=0x{:x} name={:?} r8=0x{:x} [r8]=0x{:x} r9=0x{:x} [r9]=[0x{:x} 0x{:x}] stack=[0x{:x} 0x{:x} 0x{:x}] mapcount={mc} ez={found} ra=0x{ra:x}",
+                    c.gpr.rcx, cstr(c.gpr.rdx), c.gpr.r8, rd(c.gpr.r8), c.gpr.r9, rd(c.gpr.r9), rd(c.gpr.r9 + 8),
+                    rd(c.gpr.rsp + 0x20), rd(c.gpr.rsp + 0x28), rd(c.gpr.rsp + 0x30));
             } else if rva == 0x4b45b0 {
                 crate::glog!("[gow.inst] map-build #{n} wad=0x{:x} staging_count={} cur_wad=0x{:x} old_mapcount={} ra=0x{ra:x} trace={}",
                     c.gpr.rcx, rd4(0x142018970), rd(0x142018928), rd4(c.gpr.rcx + 0x2d8), format_trace(c));
