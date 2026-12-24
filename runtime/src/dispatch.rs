@@ -1439,6 +1439,18 @@ pub unsafe extern "C" fn gow_call_ptr(cpu: *mut GowCpu, target_va: u64) {
                 crate::glog!("[gow.MISSCALL]   rcx=0x{:x} [rcx]=0x{:x} rdx=0x{:x} [rdx]=0x{:x} rax=0x{:x} trace={}",
                     c.gpr.rcx, rd(c.gpr.rcx), c.gpr.rdx, rd(c.gpr.rdx),
                     c.gpr.rax, format_trace(c));
+                let tb = if plausible_mem(c.gpr.rdi + 8, 1) {
+                    *((c.gpr.rdi + 8) as *const u8) as u64
+                } else { 0 };
+                let mut nn = String::new();
+                for k in 0..256u64 {
+                    if rd(c.image_base + 0x123b5d0 + k * 8) != 0 {
+                        nn.push_str(&format!("{k:x} "));
+                    }
+                }
+                crate::glog!("[gow.MISSCALL]   rdi=0x{:x} [rdi]=0x{:x} byte[rdi+8]=0x{tb:x} handler=0x{:x} handlers_nonnull: {nn}",
+                    c.gpr.rdi, rd(c.gpr.rdi),
+                    rd(c.image_base + 0x123b5d0 + tb * 8));
             }
         }
         // A call through a null/dead vtable slot must not look like S_OK:
