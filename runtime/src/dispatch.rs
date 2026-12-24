@@ -1624,6 +1624,126 @@ pub unsafe extern "C" fn gow_trace_enter(cpu: *mut GowCpu, rva: u32) {
                 rd(0x14506c720), rd4(rd(0x14506c720) + 8));
         }
     }
+    // Connect structure trace (entityZone02): dump each wad's chunk list
+    // once per distinct signature at f_4a87a0 entry: categories present,
+    // per-category asset vtable / dep wad / skip value vs byte[wad+0xa].
+    if (rva == 0x4a87a0 || rva == 0x672890 || rva == 0x60d4b0
+        || rva == 0x41f440 || rva == 0x41f080 || rva == 0x4e90a0)
+        && std::env::var_os("GOW_CONNECTTRACE").is_some()
+    {
+        let rd = |a: u64| -> u64 { if plausible_mem(a, 8) { *(a as *const u64) } else { 0 } } ;
+        let rd4 = |a: u64| -> u64 { if plausible_mem(a, 4) { *(a as *const u32) as u64 } else { 0 } } ;
+        let name18 = |d: u64| -> String {
+            let mut s = String::new();
+            let mut p = d + 0x18;
+            while plausible_mem(p, 1) && s.len() < 64 {
+                let b = *(p as *const u8);
+                if !(0x20..0x7f).contains(&b) { break; }
+                s.push(b as char); p += 1;
+            }
+            s
+        };
+        if rva == 0x41f440 || rva == 0x4e90a0 || rva == 0x41f080 {
+            // Load dispatch: type1 = GO desc register (f_4e90a0),
+            // type46 = GO aliases (f_41f080); both insert into scope-top.
+            let desc = c.gpr.rcx;
+            let ty = if plausible_mem(desc, 2) { *(desc as *const u16) } else { 0 };
+            let flags = if plausible_mem(desc + 2, 2) { *((desc + 2) as *const u16) } else { 0 };
+            if rva == 0x41f440 && ty != 1 && ty != 46 {
+                static COMBOS: OnceLock<Mutex<std::collections::HashMap<u32, u64>>> = OnceLock::new();
+                let combos = COMBOS.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
+                let mut m = combos.lock().unwrap();
+                let n = m.entry(((ty as u32) << 16) | flags as u32).or_insert(0);
+                *n += 1;
+                if *n == 1 || *n % 5000 == 0 {
+                    crate::glog!("[gow.ct] dispatch type={ty} flags=0x{flags:x} count={} scope_depth={}", *n, rd4(0x14123bfbc));
+                }
+            } else {
+                let scope_top = rd(0x14123c050 + rd4(0x14123bfbc).saturating_sub(1) * 8);
+                if rva == 0x41f080 {
+                    // entries: [data]=count, each 0x48 from data+4, name at +0
+                    let count = rd4(c.gpr.rdx);
+                    let mut names = String::new();
+                    for i in 0..count.min(8) {
+                        let e = c.gpr.rdx + 4 + i * 0x48;
+                        let mut s = String::new();
+                        let mut p = e;
+                        while plausible_mem(p, 1) && s.len() < 48 {
+                            let b = *(p as *const u8);
+                            if !(0x20..0x7f).contains(&b) { break; }
+                            s.push(b as char); p += 1;
+                        }
+                        names.push_str(&format!(" {s:?}"));
+                    }
+                    crate::glog!("[gow.ct] alias46 desc_name={:?} flags=0x{flags:x} entries={count} first=[{names}] scope_depth={} scope_top=0x{scope_top:x}",
+                        name18(desc), rd4(0x14123bfbc));
+                } else {
+                    crate::glog!("[gow.ct] {} type={ty} flags=0x{flags:x} name={:?} desc4=0x{:x} data=0x{:x} data_byte={} scope_depth={} scope_top=0x{scope_top:x}",
+                        if rva == 0x41f440 { "dispatch" } else { "godesc1" },
+                        name18(desc), rd4(desc + 4), c.gpr.rdx,
+                        if plausible_mem(c.gpr.rdx, 1) { *(c.gpr.rdx as *const u8) } else { 0 },
+                        rd4(0x14123bfbc));
+                }
+            }
+        } else if rva == 0x60d4b0 {
+            crate::glog!("[gow.ct] placeholder-req hash=0x{:x} count={} scope_depth={} scope_top=0x{:x}",
+                c.gpr.rcx, c.gpr.rdx, rd4(0x14123bfbc),
+                rd(0x14123c050 + rd4(0x14123bfbc).saturating_sub(1) * 8));
+        } else if rva == 0x672890 {
+            let mut s = String::new();
+            let mut p = c.gpr.rdx;
+            while plausible_mem(p, 1) && s.len() < 64 {
+                let b = *(p as *const u8);
+                if b == 0 { break; }
+                s.push(b as char); p += 1;
+            }
+            crate::glog!("[gow.ct] wad-final wad=0x{:x} name={s:?} type={} id_a={} chunks=0x{:x} scope78=0x{:x}",
+                c.gpr.rcx,
+                if plausible_mem(c.gpr.rcx + 8, 1) { *((c.gpr.rcx + 8) as *const u8) } else { 0 },
+                if plausible_mem(c.gpr.rcx + 0xa, 1) { *((c.gpr.rcx + 0xa) as *const u8) } else { 0 },
+                rd(c.gpr.rcx + 0x48), rd(c.gpr.rcx + 0x78));
+        } else {
+            let wad = c.gpr.rcx;
+            // Signature over chunk list so repeat connects stay silent.
+            let mut sig = wad ^ rd(wad + 0x48).rotate_left(17);
+            let mut chunk = rd(wad + 0x48);
+            let mut nch = 0u64;
+            while chunk != 0 && nch < 512 {
+                sig = sig.wrapping_mul(0x100000001b3) ^ rd4(chunk + 8) ^ chunk.rotate_left(7);
+                chunk = rd(chunk);
+                nch += 1;
+            }
+            static SEEN: OnceLock<Mutex<std::collections::HashSet<u64>>> = OnceLock::new();
+            let seen = SEEN.get_or_init(|| Mutex::new(std::collections::HashSet::new()));
+            if seen.lock().unwrap().insert(sig) {
+                let id_a = if plausible_mem(wad + 0xa, 1) { *((wad + 0xa) as *const u8) } else { 0 };
+                crate::glog!("[gow.ct] connect wad=0x{wad:x} type={} id_a={id_a} chunks={nch} q=[0x{:x} 0x{:x} 0x{:x} 0x{:x} 0x{:x} 0x{:x} 0x{:x} 0x{:x} 0x{:x} 0x{:x} 0x{:x} 0x{:x} 0x{:x} 0x{:x} 0x{:x} 0x{:x} 0x{:x}] scope_depth={}",
+                    if plausible_mem(wad + 8, 1) { *((wad + 8) as *const u8) } else { 0 },
+                    rd(wad), rd(wad+8), rd(wad+0x10), rd(wad+0x18), rd(wad+0x20), rd(wad+0x28),
+                    rd(wad+0x30), rd(wad+0x38), rd(wad+0x40), rd(wad+0x48), rd(wad+0x50), rd(wad+0x58),
+                    rd(wad+0x60), rd(wad+0x68), rd(wad+0x70), rd(wad+0x78), rd(wad+0x80),
+                    rd4(0x14123bfbc));
+                let mut chunk = rd(wad + 0x48);
+                let mut ci = 0u64;
+                while chunk != 0 && ci < 64 {
+                    let mask = rd4(chunk + 8);
+                    let mut cats = String::new();
+                    for cat in 0..13u64 {
+                        if mask & (1 << cat) != 0 {
+                            let asset = rd(chunk + cat * 8 + 0x78);
+                            let dep = rd(chunk + cat * 8 + 0x10);
+                            let skipv = rd4(chunk + cat * 4 + 0xe0);
+                            cats.push_str(&format!(" [{cat} asset=0x{asset:x} vt=0x{:x} dep=0x{dep:x} skipv={skipv}]",
+                                rd(asset).wrapping_sub(c.image_base)));
+                        }
+                    }
+                    crate::glog!("[gow.ct]   chunk{ci}=0x{chunk:x} mask=0x{mask:x} q8=0x{:x}{cats}", rd(chunk + 8));
+                    chunk = rd(chunk);
+                    ci += 1;
+                }
+            }
+        }
+    }
     // Wad connect trace: desc registration happens in per-asset connect
     // (vtbl+0x90 via f_4a87a0) with wad desc map pushed as scope by
     // f_4b8540. Log chunk/asset counts, deps, and BST inserts of interest.
