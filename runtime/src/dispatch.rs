@@ -2648,6 +2648,22 @@ pub unsafe extern "C" fn gow_cmps(cpu: *mut GowCpu, size: u32, rep: u32) {
 /// The CPU the background sampler thread reads (set once, never cleared).
 static SAMPLER_CPU: AtomicUsize = AtomicUsize::new(0);
 
+/// Every CPU currently inside an outermost gow_run (main, guest threads,
+/// fibers), for GOW_CPUSAMPLE. The sampler holds this lock while reading
+/// rips, and gow_run unregisters under the same lock before its CPU can be
+/// freed, so the sampler never dereferences a dead CPU.
+fn cpu_registry() -> &'static Mutex<Vec<usize>> {
+    static R: OnceLock<Mutex<Vec<usize>>> = OnceLock::new();
+    R.get_or_init(|| Mutex::new(Vec::new()))
+}
+fn cpu_register(cpu: *mut GowCpu) {
+    let mut g = cpu_registry().lock().unwrap();
+    if !g.contains(&(cpu as usize)) { g.push(cpu as usize); }
+}
+fn cpu_unregister(cpu: *mut GowCpu) {
+    cpu_registry().lock().unwrap().retain(|&a| a != cpu as usize);
+}
+
 /// Whether `cpu` is the one the background sampler keeps reading after the
 /// entry point returns. The JNI layer leaks that CPU (one per process) instead
 /// of freeing memory the sampler still touches.
@@ -2711,6 +2727,17 @@ fn start_sampler(cpu: *mut GowCpu) {
                         rd(0x238d700), rd32(0x238d750), rd(0x238d760), rd(0x238d768), rd(0x238d770),
                         rd32(0x2d50670), rd32(0x2d50680), rd32(0x2d5066c), rd32(0x2d50668));
                 }
+                // GOW_CPUSAMPLE: rip of every guest CPU, so a stuck worker/
+                // fiber/render thread is visible, not just main.
+                if std::env::var_os("GOW_CPUSAMPLE").is_some() {
+                    let g = cpu_registry().lock().unwrap();
+                    let mut parts = String::new();
+                    for &a in g.iter() {
+                        let cc = unsafe { &*(a as *const GowCpu) };
+                        parts.push_str(&format!(" {:x}", cc.rip.wrapping_sub(cc.image_base)));
+                    }
+                    crate::glog!("[gow.cpus] n={} rips:{parts}", g.len());
+                }
             }
         });
     });
@@ -2733,6 +2760,8 @@ pub unsafe extern "C" fn gow_run(cpu: *mut GowCpu, entry_rva: u32) {
     });
     crate::crashlog::set_current_cpu(cpu);
     start_sampler(cpu);
+    let outermost = (*cpu).call_depth == 0;
+    if outermost { cpu_register(cpu); }
     let c = &mut *cpu;
     // The registry is process-global and immutable, but a nested `gow_run`
     // (e.g. `crt::call` driving an `_initterm` callback / qsort comparator)
@@ -2773,6 +2802,7 @@ pub unsafe extern "C" fn gow_run(cpu: *mut GowCpu, entry_rva: u32) {
             break;
         }
     }
+    if outermost && !is_sampler_cpu(cpu) { cpu_unregister(cpu); }
 }
 
 #[cfg(test)]
