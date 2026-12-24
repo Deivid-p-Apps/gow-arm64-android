@@ -213,6 +213,31 @@ pub unsafe fn sce_call(cpu: *mut crate::dispatch::GowCpu, dll: &str, func: &str)
         f if f.contains("getMicroTileModeForSurfaceType") => { wr32(a1, 0); 0 }
         f if f.contains("getArrayModeForSurfaceType") => { wr32(a1, 1); 0 } // linear
         f if f.contains("computeSurfaceTileMode") => { wr32(a1, 8); 0 } // game's linear tile
+        // scePad: Open returns a handle; Read zeroes ScePadData (buttons,
+        // sticks, triggers, touch, timestamp ~ 96 bytes) so the guest sees a
+        // connected pad at rest instead of untouched stack garbage.
+        // GOW_PAD_BUTTONS=<hex> injects that button mask after 600 reads
+        // (press-any-button screens) for headless runs.
+        f if f.contains("scePadOpen") => 1,
+        f if f.contains("scePadRead") => {
+            static READS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let n = READS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if plausible_mem(a1, 96) {
+                std::ptr::write_bytes(a1 as *mut u8, 0, 96);
+                // analog sticks centred (128), connected flag at +0x54-ish
+                *((a1 + 8) as *mut u8) = 128;
+                *((a1 + 9) as *mut u8) = 128;
+                *((a1 + 10) as *mut u8) = 128;
+                *((a1 + 11) as *mut u8) = 128;
+                if n > 600 {
+                    if let Ok(v) = std::env::var("GOW_PAD_BUTTONS") {
+                        let mask = u32::from_str_radix(v.trim_start_matches("0x"), 16).unwrap_or(0);
+                        *(a1 as *mut u32) = mask;
+                    }
+                }
+            }
+            0
+        }
         _ => {
             crate::glog!("[gow.sce] {dll}!{func} -> 0");
             0
