@@ -318,16 +318,23 @@ pub unsafe fn com_trace_log(cpu: *mut GowCpu, target_va: u64, this: u64, args: [
         c.rip.wrapping_sub(c.image_base));
 }
 
-/// Capture MS-x64 args (rdx, r8, r9, then stack args at [rsp+0x20..],
-/// past the 32-byte shadow space; the simulated guest rsp at a host call
-/// has no return address pushed) pre-call.
+/// Stack offset of MS-x64 argument `n` (n >= 4, 0-based: arg4 is the 5th
+/// argument) from the callee rsp. The lifter pushes the return address
+/// before gow_call_ptr (recompiler lift.rs Call), so callee rsp points at
+/// the return address, shadow space is [rsp+8..rsp+0x28], and the 5th
+/// argument is at [rsp+0x28] — same layout arg() uses in d3d11_objects.
+pub fn com_stack_arg_offset(n: u64) -> u64 {
+    0x28 + (n - 4) * 8
+}
+
+/// Capture MS-x64 args (rdx, r8, r9, then stack args) pre-call.
 pub unsafe fn com_args(cpu: *mut GowCpu) -> [u64; 7] {
     let c = &*cpu;
-    let stack = |off: u64| {
-        let a = c.gpr.rsp.wrapping_add(off);
+    let stack = |n: u64| {
+        let a = c.gpr.rsp.wrapping_add(com_stack_arg_offset(n));
         if plausible_read(a, 8) { *(a as *const u64) } else { 0 }
     };
-    [c.gpr.rdx, c.gpr.r8, c.gpr.r9, stack(0x20), stack(0x28), stack(0x30), stack(0x38)]
+    [c.gpr.rdx, c.gpr.r8, c.gpr.r9, stack(4), stack(5), stack(6), stack(7)]
 }
 
 /// Function table emitted by the recompiler (gow_game.c) is registered at
@@ -1422,6 +1429,17 @@ pub unsafe extern "C" fn gow_call_ptr(cpu: *mut GowCpu, target_va: u64) {
             crate::glog!("[gow.MISSCALL] indirect target_va=0x{target_va:x} (rva would be 0x{:x}) from rva=0x{:x}",
                 target_va.wrapping_sub(c.image_base),
                 c.rip.wrapping_sub(c.image_base));
+            if std::env::var_os("GOW_ASSETTRACE").is_some() {
+                // Connect-phase vcalls (handler v28 at 0x4f0ed5, entity
+                // v80/sub58 at 0x4f858c/0x4f85bb, broadcast 0x75cc8e):
+                // log this/vtable so a dead handler is identifiable.
+                let rd = |a: u64| -> u64 {
+                    if plausible_mem(a, 8) { *(a as *const u64) } else { 0 }
+                };
+                crate::glog!("[gow.MISSCALL]   rcx=0x{:x} [rcx]=0x{:x} rdx=0x{:x} [rdx]=0x{:x} rax=0x{:x} trace={}",
+                    c.gpr.rcx, rd(c.gpr.rcx), c.gpr.rdx, rd(c.gpr.rdx),
+                    c.gpr.rax, format_trace(c));
+            }
         }
         // A call through a null/dead vtable slot must not look like S_OK:
         // rax still held the vtable pointer (often 0), so the guest's
@@ -1564,11 +1582,19 @@ pub unsafe extern "C" fn gow_trace_enter(cpu: *mut GowCpu, rva: u32) {
     let i = (c.call_trace_pos & 31) as usize;
     c.call_trace[i] = rva;
     c.call_trace_pos = c.call_trace_pos.wrapping_add(1);
-    if (rva == 0x4f8cf0 || rva == 0x423100 || rva == 0x60eda0 || rva == 0x60d8b0 || rva == 0xc3390)
+    if (rva == 0x4f8cf0 || rva == 0x423100 || rva == 0x60eda0 || rva == 0x60d8b0 || rva == 0xc3390
+        || rva == 0x672890 || rva == 0x672720 || rva == 0x60dd80 || rva == 0x60ecb0
+        || rva == 0x60d9e0 || rva == 0x41f830 || rva == 0x431b90 || rva == 0x4b45b0
+        || rva == 0x672790 || rva == 0x672290 || rva == 0x60e0b0)
         && std::env::var_os("GOW_ASSETTRACE").is_some() {
         // Asset lookup by name-hash (f_6f1fa6 call site): returning null
         // makes the caller deref word[6] and MISSCALL, then the main fence
         // never completes (run170 freeze at ~735s). Log hash/args/caller.
+        // Extended: why goHeroA00 (0x5782715a9f6de3c8) never gets a
+        // placeholder. f_60dd80 creates placeholders, f_672890 is the wad
+        // final step that should call it, f_423100 is the gate that can
+        // zero the hash, f_60ecb0 registers entities (silent drop if the
+        // parent placeholder is missing).
         static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4000 {
             let ra = if plausible_mem(c.gpr.rsp, 8) { *(c.gpr.rsp as *const u64) } else { 0 };
@@ -1578,6 +1604,65 @@ pub unsafe extern "C" fn gow_trace_enter(cpu: *mut GowCpu, rva: u32) {
                 ra.wrapping_sub(c.image_base),
                 rd(c.image_base + 0x123b680), rd(c.image_base + 0x123bfbc),
                 format_trace(c));
+            // Handler for the type byte (hash&0xff): is it registered, and
+            // do vtable slots +0x20 (create) / +0x28 (connect) point into
+            // the image? Table at image+0x123b5d0.
+            let hash = if rva == 0x60dd80 || rva == 0x60d8b0 || rva == 0x423100 {
+                c.gpr.rdx
+            } else if rva == 0x60eda0 || rva == 0x4f8cf0 {
+                c.gpr.rcx
+            } else { 0 };
+            if hash != 0 {
+                let handler = rd(c.image_base + 0x123b5d0 + (hash & 0xff) * 8);
+                let vt = rd(handler);
+                crate::glog!("[gow.asset]   hash=0x{hash:x} type=0x{:x} handler=0x{handler:x} vt=0x{vt:x} v20=0x{:x} v28=0x{:x} v90=0x{:x}",
+                    hash & 0xff, rd(vt + 0x20), rd(vt + 0x28), rd(vt + 0x90));
+            }
+            if rva == 0x60ecb0 || rva == 0x60d9e0 {
+                let ent = if rva == 0x60ecb0 { c.gpr.rcx } else { c.gpr.rdx };
+                let w = if plausible_mem(ent + 0xe, 2) {
+                    *( (ent + 0xe) as *const u16) as u64
+                } else { 0 };
+                crate::glog!("[gow.asset]   ent=0x{ent:x} [ent]=0x{:x} parent_hash=0x{:x} scene_word=0x{w:x} sub58_vt=0x{:x}",
+                    rd(ent), rd(ent + 0x30), rd(ent + 0x58));
+            }
+            if rva == 0x672890 {
+                // rdx points at the wad name string.
+                let mut s = String::new();
+                let mut p = c.gpr.rdx;
+                while plausible_mem(p, 1) && s.len() < 96 {
+                    let b = *(p as *const u8);
+                    if b == 0 { break; }
+                    s.push(b as char);
+                    p += 1;
+                }
+                crate::glog!("[gow.asset]   wad=0x{:x} name={s:?} [wad+0x50]=0x{:x}",
+                    c.gpr.rcx, rd(c.gpr.rcx + 0x50));
+            }
+            if rva == 0x60d8b0 && (c.gpr.rdx == 0x5782_715a_9f6d_e3c8 || c.gpr.rdx == 0) {
+                // Dump the tree the failing lookup walks: placeholder
+                // hashes in node+0x3f0 list and child slots node+0x88.
+                let node = c.gpr.rcx;
+                let head = node.wrapping_add(0x3f0);
+                let mut hashes = String::new();
+                let mut e = rd(head);
+                for _ in 0..128 {
+                    if e == head || e == 0 { break; }
+                    let obj = rd(e + 0x10);
+                    hashes.push_str(&format!("0x{:x}(refs={} free={} cap={}) ",
+                        rd(obj),
+                        if plausible_mem(obj + 8, 4) { *((obj + 8) as *const u32) } else { 0 },
+                        if plausible_mem(obj + 0xc, 4) { *((obj + 0xc) as *const u32) } else { 0 },
+                        if plausible_mem(obj + 0x14, 4) { *((obj + 0x14) as *const u32) } else { 0 }));
+                    e = rd(e);
+                }
+                let mut kids = String::new();
+                for k in 0..64u64 {
+                    let v = rd(node + 0x88 + k * 8);
+                    if v != 0 { kids.push_str(&format!("[{k}]=0x{v:x} ")); }
+                }
+                crate::glog!("[gow.asset]   TREE node=0x{node:x} placeholders: {hashes}| children: {kids}");
+            }
         }
     }
     if rva == 0x4f1e90 && std::env::var_os("GOW_STACKWATCH").is_some() {
@@ -2846,6 +2931,15 @@ mod jmp_stub_tests {
         assert_eq!(jmp_reg_stub(&[0xff, 0xe0, 0xcc]), Some(0));
         assert_eq!(jmp_reg_stub(&[0x48, 0xff, 0xe1]), Some(1));
         assert_eq!(jmp_reg_stub(&[0xff, 0xe7, 0xcc]), Some(7));
+    }
+
+    #[test]
+    fn com_stack_args_start_past_return_and_shadow() {
+        // Regression: com_args read stack from [rsp+0x20], one slot early
+        // (shadow-space qword), shifting every DXVK trace stack arg.
+        assert_eq!(super::com_stack_arg_offset(4), 0x28);
+        assert_eq!(super::com_stack_arg_offset(5), 0x30);
+        assert_eq!(super::com_stack_arg_offset(7), 0x40);
     }
 
     #[test]
