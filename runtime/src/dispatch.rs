@@ -1616,6 +1616,8 @@ pub unsafe extern "C" fn gow_trace_enter(cpu: *mut GowCpu, rva: u32) {
             crate::glog!("[gow.asset] HERO idx={idx} scene=0x{scene:x} [scene]=0x{:x} pool70=0x{pool:x} pool_q=[0x{:x} 0x{:x} 0x{:x} 0x{:x}] scene70_88=[0x{:x} 0x{:x} 0x{:x} 0x{:x}]",
                 rd(scene), rd(pool), rd(pool+8), rd(pool+0x10), rd(pool+0x20),
                 rd(scene+0x70), rd(scene+0x78), rd(scene+0x80), rd(scene+0x88));
+            crate::glog!("[gow.asset] HERO pool30=0x{:x} pool38=0x{:x} ctx_q=[0x{:x} 0x{:x} 0x{:x}]",
+                rd(pool+0x30), rd(pool+0x38), rd(rd(pool+0x20)), rd(rd(pool+0x20)+0x58), rd(rd(pool+0x20)+0x60));
         }
     }
     if (rva == 0x4f8cf0 || rva == 0x423100 || rva == 0x60eda0 || rva == 0x60d8b0 || rva == 0xc3390
