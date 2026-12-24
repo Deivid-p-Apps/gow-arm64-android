@@ -1599,7 +1599,7 @@ pub unsafe extern "C" fn gow_trace_enter(cpu: *mut GowCpu, rva: u32) {
     // placeholder create / entity register / name lookup / wad final step
     // with hashes so a missing GO can be followed through connect phase.
     if (rva == 0x60ecb0 || rva == 0x60dd80 || rva == 0x4f8cf0 || rva == 0x672890
-        || rva == 0x60eda0 || rva == 0x60d9e0)
+        || rva == 0x60eda0 || rva == 0x60d9e0 || rva == 0x423100)
         && std::env::var_os("GOW_GOTRACE").is_some()
     {
         static GN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -1626,7 +1626,16 @@ pub unsafe extern "C" fn gow_trace_enter(cpu: *mut GowCpu, rva: u32) {
                     c.gpr.rcx, rd(c.gpr.rcx + 0x50), ra.wrapping_sub(c.image_base));
             } else {
                 let d = if rva == 0x60eda0 || rva == 0x4f8cf0 { c.gpr.rcx } else { c.gpr.rdx };
-                crate::glog!("[gow.go] #{n} f_{rva:x} rcx=0x{:x} rdx=0x{:x} r8=0x{:x} r9=0x{:x} desc_q=[0x{:x} 0x{:x} 0x{:x} 0x{:x} 0x{:x} 0x{:x}] ra=0x{:x}",
+                // Descriptor name is inline at desc+0x20 (e.g. "goson00").
+                let mut name = String::new();
+                let mut p = d + 0x20;
+                while plausible_mem(p, 1) && name.len() < 48 {
+                    let b = *(p as *const u8);
+                    if !(0x20..0x7f).contains(&b) { break; }
+                    name.push(b as char);
+                    p += 1;
+                }
+                crate::glog!("[gow.go] #{n} f_{rva:x} rcx=0x{:x} rdx=0x{:x} r8=0x{:x} r9=0x{:x} desc_q=[0x{:x} 0x{:x} 0x{:x} 0x{:x} 0x{:x} 0x{:x}] name={name:?} ra=0x{:x}",
                     c.gpr.rcx, c.gpr.rdx, c.gpr.r8, c.gpr.r9,
                     rd(d), rd(d+8), rd(d+0x10), rd(d+0x18), rd(d+0x20), rd(d+0x28),
                     ra.wrapping_sub(c.image_base));
