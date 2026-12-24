@@ -2699,8 +2699,8 @@ fn start_sampler(cpu: *mut GowCpu) {
             let c = unsafe { &*cpu };
             if c.rip != 0 {
                 crate::glog!(
-                    "[gow.sample] rva=0x{:x} rsp=0x{:x} rbp=0x{:x} rcx=0x{:x} rdx=0x{:x} rsi=0x{:x} rdi=0x{:x} r8=0x{:x} rax=0x{:x} calls_missed={} unimpl={} rss={}MiB",
-                    c.rip.wrapping_sub(c.image_base), c.gpr.rsp, c.gpr.rbp, c.gpr.rcx, c.gpr.rdx, c.gpr.rsi, c.gpr.rdi, c.gpr.r8, c.gpr.rax,
+                    "[gow.sample] rva=0x{:x} rsp=0x{:x} rbp=0x{:x} rcx=0x{:x} rdx=0x{:x} rsi=0x{:x} rdi=0x{:x} r8=0x{:x} rax=0x{:x} rbx=0x{:x} calls_missed={} unimpl={} rss={}MiB",
+                    c.rip.wrapping_sub(c.image_base), c.gpr.rsp, c.gpr.rbp, c.gpr.rcx, c.gpr.rdx, c.gpr.rsi, c.gpr.rdi, c.gpr.r8, c.gpr.rax, c.gpr.rbx,
                     c.missing_indirect_calls, c.unimpl_hits,
                     rss_kb() / 1024
                 );
@@ -2723,9 +2723,10 @@ fn start_sampler(cpu: *mut GowCpu) {
                         let a = c.image_base + rva;
                         if plausible_read(a, 4) { unsafe { *(a as *const i32) } } else { i32::MIN }
                     };
-                    crate::glog!("[gow.jobs] workers={} wake={} total={} lvl0={} lvl1={} render_sub={} render_pres={} done_sub={} done_cons={}",
+                    crate::glog!("[gow.jobs] workers={} wake={} total={} lvl0={} lvl1={} render_sub={} render_pres={} done_sub={} done_cons={} fence10={} fence20={} fence68={} fence28={} fence2c={}",
                         rd(0x238d700), rd32(0x238d750), rd(0x238d760), rd(0x238d768), rd(0x238d770),
-                        rd32(0x2d50670), rd32(0x2d50680), rd32(0x2d5066c), rd32(0x2d50668));
+                        rd32(0x2d50670), rd32(0x2d50680), rd32(0x2d5066c), rd32(0x2d50668),
+                        rd(0x2d50650), rd(0x2d50660), rd32(0x2d506a8), rd32(0x2d50668), rd32(0x2d5066c));
                 }
                 // GOW_CPUSAMPLE: rip of every guest CPU, so a stuck worker/
                 // fiber/render thread is visible, not just main.
