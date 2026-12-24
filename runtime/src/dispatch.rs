@@ -1595,10 +1595,20 @@ pub unsafe extern "C" fn gow_trace_enter(cpu: *mut GowCpu, rva: u32) {
     let i = (c.call_trace_pos & 31) as usize;
     c.call_trace[i] = rva;
     c.call_trace_pos = c.call_trace_pos.wrapping_add(1);
+    if (rva == 0x468880 || rva == 0x4a8670)
+        && std::env::var_os("GOW_ASSETTRACE").is_some() {
+        let rd = |a: u64| -> u64 { if plausible_mem(a, 8) { *(a as *const u64) } else { 0 } };
+        // only goHeroA00 descriptor (hash at desc+0x18)
+        if rd(c.gpr.rdx + 0x18) == 0x5782715a9f6de3c8 {
+            crate::glog!("[gow.asset] HERO f_{rva:x} rcx=0x{:x} [rcx]=0x{:x} rdx=0x{:x} r8=0x{:x} vt88=0x{:x} trace={}",
+                c.gpr.rcx, rd(c.gpr.rcx), c.gpr.rdx, c.gpr.r8,
+                rd(rd(c.gpr.rcx) + 0x88), format_trace(c));
+        }
+    }
     if (rva == 0x4f8cf0 || rva == 0x423100 || rva == 0x60eda0 || rva == 0x60d8b0 || rva == 0xc3390
         || rva == 0x672890 || rva == 0x672720 || rva == 0x60dd80 || rva == 0x60ecb0
         || rva == 0x60d9e0 || rva == 0x431b90 || rva == 0x4b45b0
-        || rva == 0x672790 || rva == 0x672290 || rva == 0x60e0b0 || rva == 0x60e4b0 || rva == 0x60e5a0 || rva == 0x468880 || rva == 0x4a8670)
+        || rva == 0x672790 || rva == 0x672290 || rva == 0x60e0b0 || rva == 0x60e4b0 || rva == 0x60e5a0 )
         && std::env::var_os("GOW_ASSETTRACE").is_some() {
         // Asset lookup by name-hash (f_6f1fa6 call site): returning null
         // makes the caller deref word[6] and MISSCALL, then the main fence
