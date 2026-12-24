@@ -1599,7 +1599,7 @@ pub unsafe extern "C" fn gow_trace_enter(cpu: *mut GowCpu, rva: u32) {
     // placeholder create / entity register / name lookup / wad final step
     // with hashes so a missing GO can be followed through connect phase.
     if (rva == 0x60ecb0 || rva == 0x60dd80 || rva == 0x4f8cf0 || rva == 0x672890
-        || rva == 0x60eda0 || rva == 0x60d9e0 || rva == 0x423100)
+        || rva == 0x60eda0 || rva == 0x60d9e0 || rva == 0x423100 || rva == 0x672720 || rva == 0x60d4b0 || rva == 0x423190 || rva == 0x60d800 || rva == 0x60d660 || rva == 0x60d5c0 || rva == 0x673d00)
         && std::env::var_os("GOW_GOTRACE").is_some()
     {
         static GN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
