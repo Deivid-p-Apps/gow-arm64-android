@@ -297,6 +297,39 @@ pub fn com_trace_seen(target: u64) -> bool {
     g.insert(target)
 }
 
+/// GOW_COM_TRACE line with the vtable slot and MS-x64 args, so a frame's
+/// binds are identifiable (OMSetRenderTargets vs PSSetShaderResources vs
+/// Draw) instead of an opaque host address. Slot is found by scanning
+/// `this`'s vtable for the called target; args are rdx/r8/r9 plus the
+/// first two stack args, captured BEFORE the call by the caller.
+pub unsafe fn com_trace_log(cpu: *mut GowCpu, target_va: u64, this: u64, args: [u64; 7], r: u64) {
+    let c = &*cpu;
+    let mut slot: i64 = -1;
+    if plausible_read(this, 8) {
+        let vt = *(this as *const u64);
+        if plausible_read(vt, 8 * 160) {
+            for i in 0..160 {
+                if *((vt + (i as u64) * 8) as *const u64) == target_va { slot = i; break; }
+            }
+        }
+    }
+    crate::glog!("[gow.com] host-call @{target_va:#x} this={this:#x} slot={slot} a1={:#x} a2={:#x} a3={:#x} a4={:#x} a5={:#x} a6={:#x} a7={:#x} -> rax={r:#x} from rva={:#x}",
+        args[0], args[1], args[2], args[3], args[4], args[5], args[6],
+        c.rip.wrapping_sub(c.image_base));
+}
+
+/// Capture MS-x64 args (rdx, r8, r9, then stack args at [rsp+0x20..],
+/// past the 32-byte shadow space; the simulated guest rsp at a host call
+/// has no return address pushed) pre-call.
+pub unsafe fn com_args(cpu: *mut GowCpu) -> [u64; 7] {
+    let c = &*cpu;
+    let stack = |off: u64| {
+        let a = c.gpr.rsp.wrapping_add(off);
+        if plausible_read(a, 8) { *(a as *const u64) } else { 0 }
+    };
+    [c.gpr.rdx, c.gpr.r8, c.gpr.r9, stack(0x20), stack(0x28), stack(0x30), stack(0x38)]
+}
+
 /// Function table emitted by the recompiler (gow_game.c) is registered at
 /// startup via `install_registry`, so no extern symbol is required here.
 
@@ -1373,13 +1406,12 @@ pub unsafe extern "C" fn gow_call_ptr(cpu: *mut GowCpu, target_va: u64) {
         c.next_rva = rva;
     } else if crate::hostcall::is_host_code(target_va) {
         let this = c.gpr.rcx;
+        let args = com_args(cpu);
         let r = crate::graphics::GraphicsBridge::call_addr_raw(target_va as usize, cpu);
-        let c = &mut *cpu;
         if com_trace_seen(target_va) || std::env::var_os("GOW_COM_TRACE").is_some() {
-            crate::glog!("[gow.com] host-call @{target_va:#x} this={this:#x} -> rax={r:#x} from rva={:#x}",
-                c.rip.wrapping_sub(c.image_base));
+            com_trace_log(cpu, target_va, this, args, r);
         }
-        c.gpr.rax = r;
+        (*cpu).gpr.rax = r;
     } else {
         c.missing_indirect_calls += 1;
         let should_log = {
@@ -1445,13 +1477,12 @@ pub unsafe extern "C" fn gow_call_indirect(cpu: *mut GowCpu, target_va: u64) {
         // virtual call on a backend object (CreateSwapChain, GetAdapter,
         // CreateTexture2D, ...) was a MISSCALL and D3D never progressed.
         let this = c.gpr.rcx;
+        let args = com_args(cpu);
         let r = crate::graphics::GraphicsBridge::call_addr_raw(target_va as usize, cpu);
-        let c = &mut *cpu;
         if com_trace_seen(target_va) || std::env::var_os("GOW_COM_TRACE").is_some() {
-            crate::glog!("[gow.com] host-call @{target_va:#x} this={this:#x} -> rax={r:#x} from rva={:#x}",
-                c.rip.wrapping_sub(c.image_base));
+            com_trace_log(cpu, target_va, this, args, r);
         }
-        c.gpr.rax = r;
+        (*cpu).gpr.rax = r;
     } else {
         c.missing_indirect_calls += 1;
         // Dedup: a retry loop hitting the same dead pointer must not flood the
@@ -2662,6 +2693,23 @@ fn start_sampler(cpu: *mut GowCpu) {
                 let t = format_trace(c);
                 if !t.is_empty() {
                     crate::glog!("[gow.sample.trace] {t}");
+                }
+                // GOW_JOBTRACE: TaskManager + DxRenderThread counters
+                // (RVAs from the lifted GoW.exe; diagnostic only). Separates
+                // jobs queued vs in-flight vs lost, and submitted vs
+                // presented frames, without a debugger.
+                if std::env::var_os("GOW_JOBTRACE").is_some() {
+                    let rd = |rva: u64| {
+                        let a = c.image_base + rva;
+                        if plausible_read(a, 8) { unsafe { *(a as *const i64) } } else { i64::MIN }
+                    };
+                    let rd32 = |rva: u64| {
+                        let a = c.image_base + rva;
+                        if plausible_read(a, 4) { unsafe { *(a as *const i32) } } else { i32::MIN }
+                    };
+                    crate::glog!("[gow.jobs] workers={} wake={} total={} lvl0={} lvl1={} render_sub={} render_pres={} done_sub={} done_cons={}",
+                        rd(0x238d700), rd32(0x238d750), rd(0x238d760), rd(0x238d768), rd(0x238d770),
+                        rd32(0x2d50670), rd32(0x2d50680), rd32(0x2d5066c), rd32(0x2d50668));
                 }
             }
         });
