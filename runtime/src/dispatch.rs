@@ -1598,7 +1598,7 @@ pub unsafe extern "C" fn gow_trace_enter(cpu: *mut GowCpu, rva: u32) {
     if (rva == 0x4f8cf0 || rva == 0x423100 || rva == 0x60eda0 || rva == 0x60d8b0 || rva == 0xc3390
         || rva == 0x672890 || rva == 0x672720 || rva == 0x60dd80 || rva == 0x60ecb0
         || rva == 0x60d9e0 || rva == 0x431b90 || rva == 0x4b45b0
-        || rva == 0x672790 || rva == 0x672290 || rva == 0x60e0b0 || rva == 0x60e4b0 || rva == 0x60e5a0)
+        || rva == 0x672790 || rva == 0x672290 || rva == 0x60e0b0 || rva == 0x60e4b0 || rva == 0x60e5a0 || rva == 0x468880 || rva == 0x4a8670)
         && std::env::var_os("GOW_ASSETTRACE").is_some() {
         // Asset lookup by name-hash (f_6f1fa6 call site): returning null
         // makes the caller deref word[6] and MISSCALL, then the main fence
