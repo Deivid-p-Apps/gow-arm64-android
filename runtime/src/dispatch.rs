@@ -1771,7 +1771,7 @@ pub unsafe extern "C" fn gow_trace_enter(cpu: *mut GowCpu, rva: u32) {
     // every lookup of the entityZone02 hash, with caller + call ring.
     if (rva == 0x60ecb0 || rva == 0x60dd80 || rva == 0x423100 || rva == 0x60eda0
         || rva == 0x60d4b0 || rva == 0x672890 || rva == 0x423190 || rva == 0x673d00 || rva == 0x4e90a0
-        || rva == 0x468880 || rva == 0x4f1e90 || rva == 0x4ef500 || rva == 0x4b45b0 || rva == 0x787dc0 || rva == 0x156370 || rva == 0x156484 || rva == 0x786ae0 || rva == 0x60b9c0 || rva == 0x783820)
+        || rva == 0x468880 || rva == 0x4f1e90 || rva == 0x4ef500 || rva == 0x4b45b0 || rva == 0x787dc0 || rva == 0x156370 || rva == 0x156484 || rva == 0x786ae0 || rva == 0x60b9c0 || rva == 0x783820 || rva == 0x786a80 || rva == 0x7a6010)
         && std::env::var_os("GOW_INSTTRACE").is_some()
     {
         let rd = |a: u64| -> u64 { if plausible_mem(a, 8) { *(a as *const u64) } else { 0 } };
@@ -1789,7 +1789,15 @@ pub unsafe extern "C" fn gow_trace_enter(cpu: *mut GowCpu, rva: u32) {
             s
         };
         const EZ: u64 = 0xea764e493c4c5990;
-        if rva == 0x156484 || rva == 0x786ae0 || rva == 0x60b9c0 || rva == 0x783820 {
+        if rva == 0x786a80 || rva == 0x783820 || rva == 0x7a6010 {
+            // Lua bindings FindGameObject/GetGameObject/GetZones:
+            // rcx = lua_State; dump state qwords + string candidates.
+            crate::glog!("[gow.inst] luabind f_{rva:x} L=0x{:x} rdx=0x{:x} r8=0x{:x} r9=0x{:x} Lq=[0x{:x} 0x{:x} 0x{:x} 0x{:x} 0x{:x} 0x{:x} 0x{:x} 0x{:x}] s_rdx={:?} s_r8={:?} ra=0x{ra:x} trace={}",
+                c.gpr.rcx, c.gpr.rdx, c.gpr.r8, c.gpr.r9,
+                rd(c.gpr.rcx), rd(c.gpr.rcx+8), rd(c.gpr.rcx+0x10), rd(c.gpr.rcx+0x18),
+                rd(c.gpr.rcx+0x20), rd(c.gpr.rcx+0x28), rd(c.gpr.rcx+0x30), rd(c.gpr.rcx+0x38),
+                cstr(c.gpr.rdx), cstr(c.gpr.r8), format_trace(c));
+        } else if rva == 0x156484 || rva == 0x786ae0 || rva == 0x60b9c0 {
             crate::glog!("[gow.inst] f_{rva:x} rcx=0x{:x} rdx=0x{:x} r8=0x{:x} r9=0x{:x} gen630={} ra=0x{ra:x} trace={}",
                 c.gpr.rcx, c.gpr.rdx, c.gpr.r8, c.gpr.r9, rd4(0x14506c630), format_trace(c));
         } else if rva == 0x156370 {
