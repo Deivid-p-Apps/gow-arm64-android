@@ -671,17 +671,29 @@ pub fn registry() -> &'static [(u32, GowFunc)] {
 pub unsafe extern "C" fn gow_add64(cpu: *mut GowCpu, a: u64, b: u64, size_bits: u32) -> u64 {
     let bits = size_bits.clamp(8, 64);
     let mask = if bits == 64 { u64::MAX } else { (1u64 << bits) - 1 };
-    let full = a.wrapping_add(b);
-    let r = full & mask;
+    // CF from unsigned overflow at operand width (old full>mask never
+    // fired at 64 bits and inverted for sign-extended negative imm).
+    let (am, bm) = (a & mask, b & mask);
+    let r = am.wrapping_add(bm) & mask;
     let msb = 1u64 << (bits - 1);
     let mut f = 0u64;
-    if full > mask { f |= CF; }
+    if (am as u128) + (bm as u128) > mask as u128 { f |= CF; }
+    if (am ^ bm ^ r) & 0x10 != 0 { f |= AF; }
     if r == 0 { f |= ZF; }
     if r & msb != 0 { f |= SF; }
     f |= parity(r);
-    if ((!(a ^ b)) & (a ^ r)) & msb != 0 { f |= OF; }
+    if ((!(am ^ bm)) & (am ^ r)) & msb != 0 { f |= OF; }
     let c = &mut *cpu;
-    c.flags = (c.flags & !FLAG_MASK) | (f & FLAG_MASK);
+    c.flags = (c.flags & !(FLAG_MASK & !DF)) | (f & FLAG_MASK & !DF);
+    r
+}
+
+/// INC/DEC: like add/sub 1 but CF is preserved.
+#[no_mangle]
+pub unsafe extern "C" fn gow_incdec64(cpu: *mut GowCpu, a: u64, size_bits: u32, dec: u32) -> u64 {
+    let cf = (*cpu).flags & CF;
+    let r = if dec != 0 { gow_sub64(cpu, a, 1, size_bits) } else { gow_add64(cpu, a, 1, size_bits) };
+    (*cpu).flags = ((*cpu).flags & !CF) | cf;
     r
 }
 
@@ -693,12 +705,13 @@ pub unsafe extern "C" fn gow_sub64(cpu: *mut GowCpu, a: u64, b: u64, size_bits: 
     let msb = 1u64 << (bits - 1);
     let mut f = 0u64;
     if (a & mask) < (b & mask) { f |= CF; }
+    if ((a ^ b ^ r) & 0x10) != 0 { f |= AF; }
     if r == 0 { f |= ZF; }
     if r & msb != 0 { f |= SF; }
     f |= parity(r);
     if ((a ^ b) & (a ^ r)) & msb != 0 { f |= OF; }
     let c = &mut *cpu;
-    c.flags = (c.flags & !FLAG_MASK) | (f & FLAG_MASK);
+    c.flags = (c.flags & !(FLAG_MASK & !DF)) | (f & FLAG_MASK & !DF);
     r
 }
 
@@ -713,7 +726,7 @@ pub unsafe extern "C" fn gow_logic64(cpu: *mut GowCpu, r: u64, size_bits: u32) -
     if r & msb != 0 { f |= SF; }
     f |= parity(r);
     let c = &mut *cpu;
-    c.flags = (c.flags & !FLAG_MASK) | (f & FLAG_MASK);
+    c.flags = (c.flags & !(FLAG_MASK & !DF)) | (f & FLAG_MASK & !DF);
     r
 }
 
@@ -2455,6 +2468,12 @@ pub unsafe extern "C" fn gow_xmm_unpck(cpu: *mut GowCpu, dst: i32, src: i32, ele
         let _ = (a, av, bv);
         out[i] = 0;
     }
+    if elem == 8 {
+        // UNPCKLPD: [a0,b0]; UNPCKHPD: [a1,b1] (64-bit lanes).
+        let i = if hi != 0 { 1 } else { 0 };
+        c.xmm[dst as usize].0 = [a[i], b[i]];
+        return;
+    }
     // For 32-bit lanes: dst = [a0,b0,a1,b1] (or a2,b2,a3,b3 for hi)
     let sel = |src: [u64; 2], lane: u32| -> u64 { (src[lane as usize / 2] >> (32 * (lane % 2))) & 0xffff_ffff };
     let base = if hi != 0 { 2 } else { 0 };
@@ -2722,6 +2741,13 @@ pub unsafe extern "C" fn gow_xmm_pcmpgt(cpu: *mut GowCpu, dst: i32, src: i32, si
         for i in 0..4 { lo[i] = if (x[i] as i32) > (y[i] as i32) { 0xffff_ffff } else { 0 }; }
         out[0] = lo[0] | (lo[1] << 32); out[1] = lo[2] | (lo[3] << 32);
         *a = out;
+    } else if size == 1 {
+        for w in 0..2 {
+            let xb = a[w].to_le_bytes(); let yb = b[w].to_le_bytes();
+            let mut o = [0u8; 8];
+            for e in 0..8 { o[e] = if (xb[e] as i8) > (yb[e] as i8) { 0xff } else { 0 }; }
+            a[w] = u64::from_le_bytes(o);
+        }
     } else if size == 2 {
         let mut out = [0u64; 2];
         for w in 0..2 {
@@ -2790,33 +2816,36 @@ pub unsafe extern "C" fn gow_xmm_arith_sd(cpu: *mut GowCpu, dst: i32, src: i32, 
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn gow_xmm_sqrt(cpu: *mut GowCpu, dst: i32, is_double: u32, scalar: u32) {
+pub unsafe extern "C" fn gow_xmm_sqrt(cpu: *mut GowCpu, dst: i32, src: i32, is_double: u32, scalar: u32) {
+    // dst = sqrt(src); scalar forms preserve dst high lanes. Old helper
+    // ignored src entirely and operated on the stale dst (7,936 sites).
     let c = &mut *cpu;
+    let b = c.xmm[src as usize].0;
     let a = &mut c.xmm[dst as usize].0;
     if is_double != 0 {
-        for i in 0..(if scalar != 0 { 1 } else { 2 }) { a[i] = f64::from_bits(a[i]).sqrt().to_bits(); }
+        for i in 0..(if scalar != 0 { 1 } else { 2 }) { a[i] = f64::from_bits(b[i]).sqrt().to_bits(); }
     } else {
-        let lanes = lanes32!(*a);
-        // SQRTSS preserves lanes 1..3 (old code zeroed them).
-        let mut out = [lanes[0] as u64, lanes[1] as u64, lanes[2] as u64, lanes[3] as u64];
+        let lanes = lanes32!(b);
+        let old = lanes32!(*a);
+        let mut out = [old[0] as u64, old[1] as u64, old[2] as u64, old[3] as u64];
         for i in 0..(if scalar != 0 { 1 } else { 4 }) { out[i] = f32::from_bits(lanes[i]).sqrt().to_bits() as u64; }
         a[0] = out[0] | (out[1] << 32); a[1] = out[2] | (out[3] << 32);
     }
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn gow_xmm_rsqrt(cpu: *mut GowCpu, dst: i32) {
+pub unsafe extern "C" fn gow_xmm_rsqrt(cpu: *mut GowCpu, dst: i32, src: i32) {
     let c = &mut *cpu;
-    let lanes = lanes32!(c.xmm[dst as usize].0);
+    let lanes = lanes32!(c.xmm[src as usize].0);
     let mut o = [0u64; 4];
     for i in 0..4 { o[i] = (1.0f32 / (f32::from_bits(lanes[i])).sqrt()).to_bits() as u64; }
     c.xmm[dst as usize].0[0] = o[0] | (o[1] << 32);
     c.xmm[dst as usize].0[1] = o[2] | (o[3] << 32);
 }
 #[no_mangle]
-pub unsafe extern "C" fn gow_xmm_rcp(cpu: *mut GowCpu, dst: i32) {
+pub unsafe extern "C" fn gow_xmm_rcp(cpu: *mut GowCpu, dst: i32, src: i32) {
     let c = &mut *cpu;
-    let lanes = lanes32!(c.xmm[dst as usize].0);
+    let lanes = lanes32!(c.xmm[src as usize].0);
     let mut o = [0u64; 4];
     for i in 0..4 { o[i] = (1.0f32 / f32::from_bits(lanes[i])).to_bits() as u64; }
     c.xmm[dst as usize].0[0] = o[0] | (o[1] << 32);
@@ -2834,13 +2863,13 @@ pub unsafe extern "C" fn gow_xmm_minmax(cpu: *mut GowCpu, dst: i32, src: i32, ma
             let mut o = [0u64; 4];
             for i in 0..4 {
                 let (p, q) = (f32::from_bits(x[i]), f32::from_bits(y[i]));
-                o[i] = (if max != 0 { p.max(q) } else { p.min(q) }).to_bits() as u64;
+                o[i] = (if max != 0 { if p > q { p } else { q } } else { if p < q { p } else { q } }).to_bits() as u64;
             }
             a[0] = o[0] | (o[1] << 32); a[1] = o[2] | (o[3] << 32);
         }
         1 => {
             let (p, q) = (f32::from_bits(a[0] as u32), f32::from_bits(b[0] as u32));
-            let r = if max != 0 { p.max(q) } else { p.min(q) };
+            let r = if max != 0 { if p > q { p } else { q } } else { if p < q { p } else { q } };
             a[0] = (a[0] & 0xffff_ffff_0000_0000) | r.to_bits() as u64;
         }
         _ => {
@@ -2850,12 +2879,12 @@ pub unsafe extern "C" fn gow_xmm_minmax(cpu: *mut GowCpu, dst: i32, src: i32, ma
                 for i in 0..2 {
                     let p = f64::from_bits(a[i]);
                     let q = f64::from_bits(b[i]);
-                    o[i] = (if max != 0 { p.max(q) } else { p.min(q) }).to_bits();
+                    o[i] = (if max != 0 { if p > q { p } else { q } } else { if p < q { p } else { q } }).to_bits();
                 }
                 *a = o;
             } else {
                 let (p, q) = (f64::from_bits(a[0]), f64::from_bits(b[0]));
-                a[0] = (if max != 0 { p.max(q) } else { p.min(q) }).to_bits();
+                a[0] = (if max != 0 { if p > q { p } else { q } } else { if p < q { p } else { q } }).to_bits();
             }
         }
     }
@@ -3021,36 +3050,45 @@ pub unsafe extern "C" fn gow_xmm_cvt_xx(cpu: *mut GowCpu, dst: i32, src: i32, op
         3 => { let x = lanes32!(b); a[0]=(f32::from_bits(x[0]) as f64).to_bits(); a[1]=(f32::from_bits(x[1]) as f64).to_bits(); }
         4 => { a[0]=(f32::from_bits(b[0] as u32) as f64).to_bits(); }
         5 => { a[0]=(a[0] & 0xffff_ffff_0000_0000)|((f64::from_bits(b[0]) as f32).to_bits() as u64); }
-        6 | 7 => { let x = lanes32!(b); let mut o=[0u64;4]; for i in 0..4 { let f=f32::from_bits(x[i]); let v= if op==7 {f.trunc()} else {f.round()} as i64 as i32 as u32; o[i]=v as u64; } a[0]=o[0]|(o[1]<<32); a[1]=o[2]|(o[3]<<32); }
-        8 | 9 => { let mut o=[0u64;4]; for i in 0..2 { let f=f64::from_bits(b[i]); let v= if op==9 {f.trunc()} else {f.round()} as i64 as i32 as u32; o[i]=v as u64; } a[0]=o[0]|(o[1]<<32); a[1]=0; }
+        6 | 7 => { let x = lanes32!(b); let mut o=[0u64;4]; for i in 0..4 { let f=f32::from_bits(x[i]) as f64; let v= if op==7 {f.trunc()} else {f.round_ties_even()}; o[i]= if v.is_nan() || v >= 2147483648.0 || v < -2147483648.0 {0x8000_0000} else {(v as i32) as u32 as u64}; } a[0]=o[0]|(o[1]<<32); a[1]=o[2]|(o[3]<<32); }
+        8 | 9 => { let mut o=[0u64;4]; for i in 0..2 { let f=f64::from_bits(b[i]); let v= if op==9 {f.trunc()} else {f.round_ties_even()}; o[i]= if v.is_nan() || v >= 2147483648.0 || v < -2147483648.0 {0x8000_0000} else {(v as i32) as u32 as u64}; } a[0]=o[0]|(o[1]<<32); a[1]=0; }
         _ => {}
     }
 }
 
 /// GPR/mem -> XMM: op 0=cvtsi2ss 1=cvtsi2sd
 #[no_mangle]
-pub unsafe extern "C" fn gow_xmm_cvt_g2x(cpu: *mut GowCpu, dst: i32, op: u32, val: u64) {
+pub unsafe extern "C" fn gow_xmm_cvt_g2x(cpu: *mut GowCpu, dst: i32, op: u32, val: u64, width: u32) {
     let c = &mut *cpu;
     let a = &mut c.xmm[dst as usize].0;
+    let v: i64 = if width == 32 { val as u32 as i32 as i64 } else { val as i64 };
     match op {
-        0 => { a[0] = (a[0] & 0xffff_ffff_0000_0000) | ((val as i32 as f32).to_bits() as u64); }
-        1 => { a[0] = (val as i64 as f64).to_bits(); }
+        0 => { a[0] = (a[0] & 0xffff_ffff_0000_0000) | ((v as f32).to_bits() as u64); }
+        1 => { a[0] = (v as f64).to_bits(); }
         _ => {}
     }
 }
 
 /// XMM -> GPR: op 0=cvtss2si 1=cvtsd2si 2=cvttss2si 3=cvttsd2si
 #[no_mangle]
-pub unsafe extern "C" fn gow_xmm_cvt_x2g(cpu: *mut GowCpu, src: i32, op: u32) -> u64 {
+pub unsafe extern "C" fn gow_xmm_cvt_x2g(cpu: *mut GowCpu, src: i32, op: u32, width: u32) -> u64 {
+    // Nearest-even for cvt, trunc for cvtt; NaN/overflow -> indefinite
+    // 0x8000.. at dest width; r32 dest zero-extends.
     let c = &*cpu;
     let v = c.xmm[src as usize].0[0];
-    match op {
-        0 => f32::from_bits(v as u32).round() as i64 as u64,
-        1 => f64::from_bits(v).round() as i64 as u64,
-        2 => f32::from_bits(v as u32).trunc() as i64 as u64,
-        3 => f64::from_bits(v).trunc() as i64 as u64,
-        _ => 0,
-    }
+    let x = match op {
+        0 => (f32::from_bits(v as u32) as f64).round_ties_even(),
+        1 => f64::from_bits(v).round_ties_even(),
+        2 => (f32::from_bits(v as u32) as f64).trunc(),
+        3 => f64::from_bits(v).trunc(),
+        _ => 0.0,
+    };
+    if width == 32 {
+        if x.is_nan() || x >= 2147483648.0 || x < -2147483648.0 { 0x8000_0000 }
+        else { (x as i32) as u32 as u64 }
+    } else if x.is_nan() || x >= 9223372036854775808.0 || x < -9223372036854775808.0 {
+        0x8000_0000_0000_0000
+    } else { (x as i64) as u64 }
 }
 
 
@@ -3061,6 +3099,10 @@ pub unsafe extern "C" fn gow_xmm_to_gpr_val(cpu: *mut GowCpu, dst: i32, v: u64) 
 #[no_mangle]
 pub unsafe extern "C" fn gow_xmm_lane0(cpu: *mut GowCpu, reg: i32) -> u64 {
     (*cpu).xmm[reg as usize].0[0]
+}
+#[no_mangle]
+pub unsafe extern "C" fn gow_xmm_lane1(cpu: *mut GowCpu, reg: i32) -> u64 {
+    (*cpu).xmm[reg as usize].0[1]
 }
 #[no_mangle]
 pub unsafe extern "C" fn gow_xmm_movd_reg(cpu: *mut GowCpu, dst: i32, src: i32, movq: u32) {
@@ -3082,6 +3124,16 @@ fn movmsk_ps(v: [u64; 2]) -> u64 {
 #[no_mangle]
 pub unsafe extern "C" fn gow_xmm_movmsk_val(cpu: *mut GowCpu, src: i32) -> u64 {
     movmsk_ps((*cpu).xmm[src as usize].0)
+}
+
+fn movmsk_pd(v: [u64; 2]) -> u64 {
+    // MOVMSKPD: sign bits of the two f64 lanes.
+    ((v[0] >> 63) & 1) | (((v[1] >> 63) & 1) << 1)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn gow_xmm_movmsk_pd_val(cpu: *mut GowCpu, src: i32) -> u64 {
+    movmsk_pd((*cpu).xmm[src as usize].0)
 }
 
 #[no_mangle]
@@ -3394,6 +3446,8 @@ mod jmp_stub_tests {
         assert_eq!(super::movmsk_ps([0x8000_0000_0000_0000, 0]), 0b0010);
         assert_eq!(super::movmsk_ps([0, 0x8000_0000_0000_0000]), 0b1000);
         assert_eq!(super::movmsk_ps([0, 0]), 0);
+        assert_eq!(super::movmsk_pd([0x8000_0000_0000_0000, 0]), 0b01);
+        assert_eq!(super::movmsk_pd([0, 0x8000_0000_0000_0000]), 0b10);
     }
 
     #[test]

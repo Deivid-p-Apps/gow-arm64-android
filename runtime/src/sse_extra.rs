@@ -62,8 +62,9 @@ pub unsafe extern "C" fn gow_xmm_pshufb(cpu: *mut GowCpu, dst: i32, src: i32) {
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn gow_xmm_pabs(cpu: *mut GowCpu, dst: i32, elem: u32) {
+pub unsafe extern "C" fn gow_xmm_pabs(cpu: *mut GowCpu, dst: i32, src: i32, elem: u32) {
     let c = &mut *cpu;
+    c.xmm[dst as usize].0 = c.xmm[src as usize].0;
     let a = &mut c.xmm[dst as usize].0;
     let mut o = [0u64; 2];
     for w in 0..2 {
@@ -262,18 +263,18 @@ pub unsafe extern "C" fn gow_xmm_punpck_qdq(cpu: *mut GowCpu, dst: i32, src: i32
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn gow_xmm_movshdup(cpu: *mut GowCpu, reg: i32) {
+pub unsafe extern "C" fn gow_xmm_movshdup(cpu: *mut GowCpu, reg: i32, src: i32) {
     let c = &mut *cpu;
-    let a = crate::dispatch::LANES32(c.xmm[reg as usize].0);
+    let a = crate::dispatch::LANES32(c.xmm[src as usize].0);
     let o = [a[1], a[1], a[3], a[3]];
     c.xmm[reg as usize].0[0] = o[0] as u64 | (o[1] as u64) << 32;
     c.xmm[reg as usize].0[1] = o[2] as u64 | (o[3] as u64) << 32;
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn gow_xmm_movsldup(cpu: *mut GowCpu, reg: i32) {
+pub unsafe extern "C" fn gow_xmm_movsldup(cpu: *mut GowCpu, reg: i32, src: i32) {
     let c = &mut *cpu;
-    let a = crate::dispatch::LANES32(c.xmm[reg as usize].0);
+    let a = crate::dispatch::LANES32(c.xmm[src as usize].0);
     let o = [a[0], a[0], a[2], a[2]];
     c.xmm[reg as usize].0[0] = o[0] as u64 | (o[1] as u64) << 32;
     c.xmm[reg as usize].0[1] = o[2] as u64 | (o[3] as u64) << 32;
@@ -303,14 +304,14 @@ pub unsafe extern "C" fn gow_xmm_blendps(cpu: *mut GowCpu, dst: i32, src: i32, i
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn gow_xmm_roundps(cpu: *mut GowCpu, reg: i32, imm: u32) {
+pub unsafe extern "C" fn gow_xmm_roundps(cpu: *mut GowCpu, reg: i32, src: i32, imm: u32) {
     let c = &mut *cpu;
-    let a = crate::dispatch::LANES32(c.xmm[reg as usize].0);
+    let a = crate::dispatch::LANES32(c.xmm[src as usize].0);
     let mode = imm & 3;
     let mut o = [0u32; 4];
     for i in 0..4 {
         let x = f32::from_bits(a[i]);
-        o[i] = match mode { 0 => x.round(), 1 => x.floor(), 2 => x.ceil(), _ => x.trunc() }.to_bits();
+        o[i] = match mode { 0 => x.round_ties_even(), 1 => x.floor(), 2 => x.ceil(), _ => x.trunc() }.to_bits();
     }
     c.xmm[reg as usize].0[0] = o[0] as u64 | (o[1] as u64) << 32;
     c.xmm[reg as usize].0[1] = o[2] as u64 | (o[3] as u64) << 32;

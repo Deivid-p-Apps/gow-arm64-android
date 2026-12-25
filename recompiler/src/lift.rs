@@ -1018,7 +1018,7 @@ fn emit(c: &mut String, insn: &Instruction, image_base: u64, iat: &std::collecti
                 reg_read(reg_at(insn, 0))
             };
             let bits = if dst == OpKind::Memory { mem_size(insn) * 8 } else { gpr_width(reg_at(insn, 0)) };
-            let call = if m == Inc { format!("gow_add64(cpu, _a, 1, {bits})") } else { format!("gow_sub64(cpu, _a, 1, {bits})") };
+            let call = format!("gow_incdec64(cpu, _a, {bits}, {})", if m == Inc {0} else {1});
             let store = if dst == OpKind::Memory {
                 format!("gow_store(cpu, {}, _r, {});", mem_expr(insn, image_base), mem_size(insn))
             } else {
@@ -1175,7 +1175,7 @@ fn emit(c: &mut String, insn: &Instruction, image_base: u64, iat: &std::collecti
         Popcnt => {
             let r = reg_at(insn, 0);
             let a = operand_read(insn, 1, image_base).unwrap_or_else(|| "0".into());
-            writeln!(c, "  {{ uint64_t _v = {a}; gow_logic64(cpu, _v, 64); gow_logic64(cpu, 0, 64); {} }}",
+            writeln!(c, "  {{ uint64_t _v = {a}; gow_logic64(cpu, _v, {}); {} }}", gpr_width(reg_at(insn, 1)),
                 reg_write(r, &format!("(uint64_t)__builtin_popcountll(_v)")))?;
             return Ok(false);
         }
@@ -1550,6 +1550,7 @@ fn emit_sse(insn: &Instruction, image_base: u64) -> Option<String> {
         Pcmpeqd => { let s = load_src(&mut out); if let (Some(d),Some(s))=(dreg,s){ let _=writeln!(out,"  gow_xmm_pcmpeq(cpu, {d}, {s}, 4);"); return Some(out);} None }
         Pcmpgtd => { let s = load_src(&mut out); if let (Some(d),Some(s))=(dreg,s){ let _=writeln!(out,"  gow_xmm_pcmpgt(cpu, {d}, {s}, 4);"); return Some(out);} None }
         Pcmpgtw => { let s = load_src(&mut out); if let (Some(d),Some(s))=(dreg,s){ let _=writeln!(out,"  gow_xmm_pcmpgt(cpu, {d}, {s}, 2);"); return Some(out);} None }
+        Pcmpgtb => { let s = load_src(&mut out); if let (Some(d),Some(s))=(dreg,s){ let _=writeln!(out,"  gow_xmm_pcmpgt(cpu, {d}, {s}, 1);"); return Some(out);} None }
         Pmaxub => { let s = load_src(&mut out); if let (Some(d),Some(s))=(dreg,s){ let _=writeln!(out,"  gow_xmm_pmax(cpu, {d}, {s}, 1, 0);"); return Some(out);} None }
         Pmaxsd => { let s = load_src(&mut out); if let (Some(d),Some(s))=(dreg,s){ let _=writeln!(out,"  gow_xmm_pmax(cpu, {d}, {s}, 4, 1);"); return Some(out);} None }
         Addps => { let s = load_src(&mut out); if let (Some(d),Some(s))=(dreg,s){ let _=writeln!(out,"  gow_xmm_arith_ps(cpu, {d}, {s}, 0);"); return Some(out);} None }
@@ -1568,20 +1569,20 @@ fn emit_sse(insn: &Instruction, image_base: u64) -> Option<String> {
         Subsd => { let s = load_src(&mut out); if let (Some(d),Some(s))=(dreg,s){ let _=writeln!(out,"  gow_xmm_arith_sd(cpu, {d}, {s}, 1);"); return Some(out);} None }
         Mulsd => { let s = load_src(&mut out); if let (Some(d),Some(s))=(dreg,s){ let _=writeln!(out,"  gow_xmm_arith_sd(cpu, {d}, {s}, 2);"); return Some(out);} None }
         Divsd => { let s = load_src(&mut out); if let (Some(d),Some(s))=(dreg,s){ let _=writeln!(out,"  gow_xmm_arith_sd(cpu, {d}, {s}, 3);"); return Some(out);} None }
-        Sqrtps => { if let Some(d)=dreg { let _=writeln!(out,"  gow_xmm_sqrt(cpu, {d}, 0, 0);"); return Some(out);} None }
-        Sqrtss => { if let Some(d)=dreg { let _=writeln!(out,"  gow_xmm_sqrt(cpu, {d}, 0, 1);"); return Some(out);} None }
-        Sqrtpd => { if let Some(d)=dreg { let _=writeln!(out,"  gow_xmm_sqrt(cpu, {d}, 1, 0);"); return Some(out);} None }
-        Sqrtsd => { if let Some(d)=dreg { let _=writeln!(out,"  gow_xmm_sqrt(cpu, {d}, 1, 1);"); return Some(out);} None }
-        Rsqrtps => { if let Some(d)=dreg { let _=writeln!(out,"  gow_xmm_rsqrt(cpu, {d});"); return Some(out);} None }
-        Rcpps => { if let Some(d)=dreg { let _=writeln!(out,"  gow_xmm_rcp(cpu, {d});"); return Some(out);} None }
+        Sqrtps => { let s=load_src(&mut out); if let (Some(d),Some(s))=(dreg,s){ let _=writeln!(out,"  gow_xmm_sqrt(cpu, {d}, {s}, 0, 0);"); return Some(out);} None }
+        Sqrtss => { let s=load_src(&mut out); if let (Some(d),Some(s))=(dreg,s){ let _=writeln!(out,"  gow_xmm_sqrt(cpu, {d}, {s}, 0, 1);"); return Some(out);} None }
+        Sqrtpd => { let s=load_src(&mut out); if let (Some(d),Some(s))=(dreg,s){ let _=writeln!(out,"  gow_xmm_sqrt(cpu, {d}, {s}, 1, 0);"); return Some(out);} None }
+        Sqrtsd => { let s=load_src(&mut out); if let (Some(d),Some(s))=(dreg,s){ let _=writeln!(out,"  gow_xmm_sqrt(cpu, {d}, {s}, 1, 1);"); return Some(out);} None }
+        Rsqrtps => { let s=load_src(&mut out); if let (Some(d),Some(s))=(dreg,s){ let _=writeln!(out,"  gow_xmm_rsqrt(cpu, {d}, {s});"); return Some(out);} None }
+        Rcpps => { let s=load_src(&mut out); if let (Some(d),Some(s))=(dreg,s){ let _=writeln!(out,"  gow_xmm_rcp(cpu, {d}, {s});"); return Some(out);} None }
         Minps => { let s = load_src(&mut out); if let (Some(d),Some(s))=(dreg,s){ let _=writeln!(out,"  gow_xmm_minmax(cpu, {d}, {s}, 0, 0);"); return Some(out);} None }
         Maxps => { let s = load_src(&mut out); if let (Some(d),Some(s))=(dreg,s){ let _=writeln!(out,"  gow_xmm_minmax(cpu, {d}, {s}, 1, 0);"); return Some(out);} None }
         Minss => { let s = load_src(&mut out); if let (Some(d),Some(s))=(dreg,s){ let _=writeln!(out,"  gow_xmm_minmax(cpu, {d}, {s}, 0, 1);"); return Some(out);} None }
         Maxss => { let s = load_src(&mut out); if let (Some(d),Some(s))=(dreg,s){ let _=writeln!(out,"  gow_xmm_minmax(cpu, {d}, {s}, 1, 1);"); return Some(out);} None }
         Minsd => { let s = load_src(&mut out); if let (Some(d),Some(s))=(dreg,s){ let _=writeln!(out,"  gow_xmm_minmax(cpu, {d}, {s}, 0, 2);"); return Some(out);} None }
         Maxsd => { let s = load_src(&mut out); if let (Some(d),Some(s))=(dreg,s){ let _=writeln!(out,"  gow_xmm_minmax(cpu, {d}, {s}, 1, 2);"); return Some(out);} None }
-        Unpcklps | Unpcklpd => { let s=load_src(&mut out); if let (Some(d),Some(s))=(dreg,s){ let _=writeln!(out,"  gow_xmm_unpck(cpu, {d}, {s}, 4, 0);"); return Some(out);} None }
-        Unpckhps | Unpckhpd => { let s=load_src(&mut out); if let (Some(d),Some(s))=(dreg,s){ let _=writeln!(out,"  gow_xmm_unpck(cpu, {d}, {s}, 4, 1);"); return Some(out);} None }
+        Unpcklps | Unpcklpd => { let s=load_src(&mut out); if let (Some(d),Some(s))=(dreg,s){ let e=if m==Unpcklpd {8} else {4}; let _=writeln!(out,"  gow_xmm_unpck(cpu, {d}, {s}, {e}, 0);"); return Some(out);} None }
+        Unpckhps | Unpckhpd => { let s=load_src(&mut out); if let (Some(d),Some(s))=(dreg,s){ let e=if m==Unpckhpd {8} else {4}; let _=writeln!(out,"  gow_xmm_unpck(cpu, {d}, {s}, {e}, 1);"); return Some(out);} None }
         Minpd => { let s=load_src(&mut out); if let (Some(d),Some(s))=(dreg,s){ let _=writeln!(out,"  gow_xmm_minmax(cpu, {d}, {s}, 0, 3);"); return Some(out);} None }
         Maxpd => { let s=load_src(&mut out); if let (Some(d),Some(s))=(dreg,s){ let _=writeln!(out,"  gow_xmm_minmax(cpu, {d}, {s}, 1, 3);"); return Some(out);} None }
         Movhlps => { if let (Some(d),Some(s))=(dreg,sreg){ let _=writeln!(out,"  gow_xmm_movhl(cpu, {d}, {s});"); return Some(out);} None }
@@ -1597,9 +1598,9 @@ fn emit_sse(insn: &Instruction, image_base: u64) -> Option<String> {
         Packssdw => { let s=load_src(&mut out); if let (Some(d),Some(s))=(dreg,s){ let _=writeln!(out,"  gow_xmm_pack(cpu, {d}, {s}, 2, 1);"); return Some(out);} None }
         Packusdw => { let s=load_src(&mut out); if let (Some(d),Some(s))=(dreg,s){ let _=writeln!(out,"  gow_xmm_pack(cpu, {d}, {s}, 2, 0);"); return Some(out);} None }
         Pshufb => { let s=load_src(&mut out); if let (Some(d),Some(s))=(dreg,s){ let _=writeln!(out,"  gow_xmm_pshufb(cpu, {d}, {s});"); return Some(out);} None }
-        Pabsd => { if let Some(d)=dreg { let _=writeln!(out,"  gow_xmm_pabs(cpu, {d}, 4);"); return Some(out);} None }
-        Pabsw => { if let Some(d)=dreg { let _=writeln!(out,"  gow_xmm_pabs(cpu, {d}, 2);"); return Some(out);} None }
-        Pabsb => { if let Some(d)=dreg { let _=writeln!(out,"  gow_xmm_pabs(cpu, {d}, 1);"); return Some(out);} None }
+        Pabsd => { let s=load_src(&mut out); if let (Some(d),Some(s))=(dreg,s){ let _=writeln!(out,"  gow_xmm_pabs(cpu, {d}, {s}, 4);"); return Some(out);} None }
+        Pabsw => { let s=load_src(&mut out); if let (Some(d),Some(s))=(dreg,s){ let _=writeln!(out,"  gow_xmm_pabs(cpu, {d}, {s}, 2);"); return Some(out);} None }
+        Pabsb => { let s=load_src(&mut out); if let (Some(d),Some(s))=(dreg,s){ let _=writeln!(out,"  gow_xmm_pabs(cpu, {d}, {s}, 1);"); return Some(out);} None }
         Pmulld => { let s=load_src(&mut out); if let (Some(d),Some(s))=(dreg,s){ let _=writeln!(out,"  gow_xmm_pmulld(cpu, {d}, {s});"); return Some(out);} None }
         Pminsw => { let s=load_src(&mut out); if let (Some(d),Some(s))=(dreg,s){ let _=writeln!(out,"  gow_xmm_pminmax(cpu, {d}, {s}, 2, 0, 1);"); return Some(out);} None }
         Pmaxsw => { let s=load_src(&mut out); if let (Some(d),Some(s))=(dreg,s){ let _=writeln!(out,"  gow_xmm_pminmax(cpu, {d}, {s}, 2, 1, 1);"); return Some(out);} None }
@@ -1620,7 +1621,8 @@ fn emit_sse(insn: &Instruction, image_base: u64) -> Option<String> {
         Movmskps | Movmskpd => {
             let s = xmm_index(insn.op1_register())?;
             let (base,_,_) = classify(insn.op0_register())?;
-            let _=writeln!(out,"  GOW_REG(cpu, {base}) = gow_xmm_movmsk_val(cpu, {s});"); return Some(out);
+            let f = if m==Movmskpd {"gow_xmm_movmsk_pd_val"} else {"gow_xmm_movmsk_val"};
+            let _=writeln!(out,"  GOW_REG(cpu, {base}) = {f}(cpu, {s});"); return Some(out);
         }
         // --- AVX/MMX aliases (2-operand forms) ---
         Vmovaps | Vmovups | Vmovapd | Vmovdqa | Vmovdqu => {
@@ -1658,16 +1660,16 @@ fn emit_sse(insn: &Instruction, image_base: u64) -> Option<String> {
         }
         Cvtsi2ss | Cvtsi2sd => {
             let d = match dreg { Some(x)=>x, None=>return None };
-            let (src, mem) = if insn.op1_kind()==OpKind::Memory { (format!("gow_load(cpu, {}, 8)", mem_expr(insn, image_base)), true) } else { (reg_read(insn.op1_register()), false) };
-            let _ = mem;
+            let width = if insn.op1_kind()==OpKind::Memory { mem_size(insn) * 8 } else { gpr_width(insn.op1_register()) };
+            let src = if insn.op1_kind()==OpKind::Memory { format!("gow_load(cpu, {}, {})", mem_expr(insn, image_base), width / 8) } else { reg_read(insn.op1_register()) };
             let op = if m==Cvtsi2ss {0} else {1};
-            let _=writeln!(out,"  gow_xmm_cvt_g2x(cpu, {d}, {op}, {src});"); return Some(out);
+            let _=writeln!(out,"  gow_xmm_cvt_g2x(cpu, {d}, {op}, {src}, {width});"); return Some(out);
         }
         Cvtss2si | Cvtsd2si | Cvttss2si | Cvttsd2si => {
             let (base,_,_) = classify(insn.op0_register())?;
             let s = if insn.op1_kind()==OpKind::Memory { let _=writeln!(out,"  gow_load_xmm(cpu, {SCRATCH}, {});", mem_expr(insn, image_base)); SCRATCH } else { sreg? };
             let op = match m { Cvtss2si=>0, Cvtsd2si=>1, Cvttss2si=>2, _=>3 };
-            let _=writeln!(out,"  GOW_REG(cpu, {base}) = gow_xmm_cvt_x2g(cpu, {s}, {op});"); return Some(out);
+            let _=writeln!(out,"  GOW_REG(cpu, {base}) = gow_xmm_cvt_x2g(cpu, {s}, {op}, {});", gpr_width(insn.op0_register())); return Some(out);
         }
         Movd | Movq => {
             let movq = if m==Movq {1} else {0};
@@ -1701,20 +1703,21 @@ fn emit_sse(insn: &Instruction, image_base: u64) -> Option<String> {
         Psrlw => { let s = shift_count_expr(insn, sreg, image_base); if let (Some(d),Some(c))=(dreg,s){ let _=writeln!(out,"  gow_xmm_shift(cpu, {d}, {c}, 0, 2);"); return Some(out);} None }
         Psrlq => { let s = shift_count_expr(insn, sreg, image_base); if let (Some(d),Some(c))=(dreg,s){ let _=writeln!(out,"  gow_xmm_shift(cpu, {d}, {c}, 0, 8);"); return Some(out);} None }
         Psrad => { let s = shift_count_expr(insn, sreg, image_base); if let (Some(d),Some(c))=(dreg,s){ let _=writeln!(out,"  gow_xmm_shift(cpu, {d}, {c}, 1, 4);"); return Some(out);} None }
-        Unpcklps | Unpcklpd | Vunpcklps | Vunpcklpd => { if let (Some(d),Some(s))=(dreg,sreg){ let _=writeln!(out,"  gow_xmm_unpck(cpu, {d}, {s}, 4, 0);"); return Some(out);} None }
-        Unpckhps | Unpckhpd | Vunpckhps | Vunpckhpd => { if let (Some(d),Some(s))=(dreg,sreg){ let _=writeln!(out,"  gow_xmm_unpck(cpu, {d}, {s}, 4, 1);"); return Some(out);} None }
+        Psraw => { let s = shift_count_expr(insn, sreg, image_base); if let (Some(d),Some(c))=(dreg,s){ let _=writeln!(out,"  gow_xmm_shift(cpu, {d}, {c}, 1, 2);"); return Some(out);} None }
+        Unpcklps | Unpcklpd | Vunpcklps | Vunpcklpd => { if let (Some(d),Some(s))=(dreg,sreg){ let e=if matches!(m, Unpcklpd|Vunpcklpd) {8} else {4}; let _=writeln!(out,"  gow_xmm_unpck(cpu, {d}, {s}, {e}, 0);"); return Some(out);} None }
+        Unpckhps | Unpckhpd | Vunpckhps | Vunpckhpd => { if let (Some(d),Some(s))=(dreg,sreg){ let e=if matches!(m, Unpckhpd|Vunpckhpd) {8} else {4}; let _=writeln!(out,"  gow_xmm_unpck(cpu, {d}, {s}, {e}, 1);"); return Some(out);} None }
         Punpckldq => { if let (Some(d),Some(s))=(dreg,sreg){ let _=writeln!(out,"  gow_xmm_punpck32(cpu, {d}, {s}, 4, 0);"); return Some(out);} None }
         Punpckhdq => { if let (Some(d),Some(s))=(dreg,sreg){ let _=writeln!(out,"  gow_xmm_punpck32(cpu, {d}, {s}, 4, 1);"); return Some(out);} None }
         Punpcklwd | Punpckhwd => { let hi = if m==Punpckhwd {1} else {0}; if let (Some(d),Some(s))=(dreg,sreg){ let _=writeln!(out,"  gow_xmm_punpck_wd(cpu, {d}, {s}, {hi});"); return Some(out);} None }
         Punpcklqdq | Punpckhqdq => { let hi = if m==Punpckhqdq {1} else {0}; if let (Some(d),Some(s))=(dreg,sreg){ let _=writeln!(out,"  gow_xmm_punpck_qdq(cpu, {d}, {s}, {hi});"); return Some(out);} None }
-        Movshdup => { if let Some(d)=dreg { let _=writeln!(out,"  gow_xmm_movshdup(cpu, {d});"); return Some(out);} None }
+        Movshdup => { let s=load_src(&mut out); if let (Some(d),Some(s))=(dreg,s){ let _=writeln!(out,"  gow_xmm_movshdup(cpu, {d}, {s});"); return Some(out);} None }
         Movhpd => {
-            if insn.op0_kind()==OpKind::Memory { if let Some(s)=sreg { let _=writeln!(out,"  gow_store(cpu, {}, gow_xmm_lane0(cpu,{s}), 8);", mem_expr(insn, image_base)); return Some(out);} }
+            if insn.op0_kind()==OpKind::Memory { if let Some(s)=sreg { let _=writeln!(out,"  gow_store(cpu, {}, gow_xmm_lane1(cpu,{s}), 8);", mem_expr(insn, image_base)); return Some(out);} }
             else if insn.op1_kind()==OpKind::Memory { if let Some(d)=dreg { let _=writeln!(out,"  gow_xmm_set_lane1(cpu, {d}, gow_load(cpu, {}, 8));", mem_expr(insn, image_base)); return Some(out);} }
             else if let (Some(d),Some(s))=(dreg,sreg){ let _=writeln!(out,"  gow_xmm_movhpd(cpu, {d}, {s});"); return Some(out);}
             None
         }
-        Movsldup => { if let Some(d)=dreg { let _=writeln!(out,"  gow_xmm_movsldup(cpu, {d});"); return Some(out);} None }
+        Movsldup => { let s=load_src(&mut out); if let (Some(d),Some(s))=(dreg,s){ let _=writeln!(out,"  gow_xmm_movsldup(cpu, {d}, {s});"); return Some(out);} None }
         Haddps => { if let (Some(d),Some(s))=(dreg,sreg){ let _=writeln!(out,"  gow_xmm_hadd(cpu, {d}, {s});"); return Some(out);} None }
         Blendps | Vblendps => { let s=load_src(&mut out); if let (Some(d),Some(s))=(dreg,s){ let _=writeln!(out,"  gow_xmm_blendps(cpu, {d}, {s}, {});", insn.immediate8()); return Some(out);} None }
         Vpermilps => {
@@ -1726,7 +1729,7 @@ fn emit_sse(insn: &Instruction, image_base: u64) -> Option<String> {
             }
             None
         }
-        Roundps => { if let Some(d)=dreg { let _=writeln!(out,"  gow_xmm_roundps(cpu, {d}, {});", insn.immediate8()); return Some(out);} None }
+        Roundps => { let s=load_src(&mut out); if let (Some(d),Some(s))=(dreg,s){ let _=writeln!(out,"  gow_xmm_roundps(cpu, {d}, {s}, {});", insn.immediate8()); return Some(out);} None }
         Insertps => { let s=load_src(&mut out); if let (Some(d),Some(s))=(dreg,s){ let _=writeln!(out,"  gow_xmm_insertps(cpu, {d}, {s}, {});", insn.immediate8()); return Some(out);} None }
         Addsubps => { let s=load_src(&mut out); if let (Some(d),Some(s))=(dreg,s){ let _=writeln!(out,"  gow_xmm_addsubps(cpu, {d}, {s});"); return Some(out);} None }
         Palignr => {
