@@ -148,8 +148,7 @@ impl SyncObjects {
             if exclusive {
                 if st.0 == 0 && st.2 == 0 {
                     st.0 = me;
-                    st.1 = 1; caller_rva=0x{:x}", crate::crashlog::current_rva());
-                    }
+                    st.1 = 1;
                     return;
                 }
                 if st.0 == me {
@@ -180,8 +179,7 @@ impl SyncObjects {
             if st.0 == me {
                 st.1 = st.1.saturating_sub(1);
                 if st.1 == 0 {
-                    st.0 = 0; caller_rva=0x{:x}", crate::crashlog::current_rva());
-                    }
+                    st.0 = 0;
                 }
             } else if st.0 != 0 {
                 // Release by non-owner: Windows would corrupt; just clear
