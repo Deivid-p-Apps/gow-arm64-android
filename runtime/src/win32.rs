@@ -1237,7 +1237,11 @@ impl ImportResolver {
                 c.gpr.rax = crate::fibers::current_handle();
                 true
             }
-            ("kernel32.dll", "GetCurrentThread") | ("kernel32.dll", "GetCurrentProcess") => { c.gpr.rax = 0xffff_ffff_ffff_ffff; true }
+            // Pseudo-handles: process = -1, thread = -2. Returning -1 for
+            // both made DuplicateHandle(GetCurrentThread()) produce a
+            // process handle and GetThreadId on it answer 0.
+            ("kernel32.dll", "GetCurrentProcess") => { c.gpr.rax = u64::MAX; true }
+            ("kernel32.dll", "GetCurrentThread") => { c.gpr.rax = u64::MAX - 1; true }
             ("kernel32.dll", "DuplicateHandle") => {
                 // (hSrcProcess, hSource, hTargetProcess, lpTarget, access,
                 // inherit, options): the CRT/engine pattern duplicates a handle
@@ -1247,7 +1251,13 @@ impl ImportResolver {
                 let a6 = if crate::dispatch::plausible_mem(arg(2), 8) { *(arg(2) as *const u64) } else { 0 };
                 let ok = a1 != 0;
                 if ok {
-                    if okp(a3, 8) { *(a3 as *mut u64) = a1; }
+                    // Duplicating a pseudo-handle mints a real handle.
+                    let dup = if a1 == u64::MAX - 1 {
+                        self.threads.register_current()
+                    } else {
+                        a1
+                    };
+                    if okp(a3, 8) { *(a3 as *mut u64) = dup; }
                     if a6 & 1 != 0 { self.files.close(a1); }
                 }
                 c.gpr.rax = ok as u64;

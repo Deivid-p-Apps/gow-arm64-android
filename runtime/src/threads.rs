@@ -523,8 +523,24 @@ impl ThreadTable {
     }
 
     /// The stable guest id behind a CreateThread handle (GetThreadId).
+    /// The -2 pseudo-handle (GetCurrentThread) resolves to the caller.
     pub fn thread_id(&self, handle: u64) -> u64 {
+        if handle == u64::MAX - 1 {
+            return crate::win32::tid();
+        }
         self.tids.lock().unwrap().get(&handle).copied().unwrap_or(0)
+    }
+
+    /// DuplicateHandle on the -2 pseudo-handle: mint a real handle bound
+    /// to the calling thread's stable id, like Windows. The engine's
+    /// static initializer duplicates the main thread handle and records
+    /// GetThreadId(dup) as the main-thread id; copying -2 (or the old
+    /// -1) verbatim made that id 0, so every IsMainThread check failed
+    /// and Lua Spawn aborted "must occur on main thread".
+    pub fn register_current(&self) -> u64 {
+        let id = self.next.fetch_add(1, Ordering::Relaxed);
+        self.tids.lock().unwrap().insert(id, crate::win32::tid());
+        id
     }
 
     /// Is this handle one of our thread handles? (D019)
@@ -569,6 +585,20 @@ impl Default for ThreadTable {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn duplicated_current_thread_handle_resolves_to_caller_id() {
+        // Engine static init: DuplicateHandle(GetCurrentThread()) then
+        // GetThreadId(dup) recorded as main-thread id. Verbatim pseudo-
+        // handle copy made it 0 and Spawn aborted off-main-thread.
+        let table = super::ThreadTable::new();
+        let dup = table.register_current();
+        assert_ne!(dup, u64::MAX);
+        assert_ne!(dup, u64::MAX - 1);
+        assert_eq!(table.thread_id(dup), crate::win32::tid());
+        assert_eq!(table.thread_id(u64::MAX - 1), crate::win32::tid());
+        assert_eq!(table.thread_id(u64::MAX), 0);
+    }
+
     #[test]
     fn auto_reset_event_is_consumed_by_one_wait() {
         // DxRenderThread creates its events CreateEventA(0,0,0,0): auto-reset.
