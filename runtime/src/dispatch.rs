@@ -1610,7 +1610,6 @@ pub unsafe extern "C" fn gow_enter(cpu: *mut GowCpu, frame: u64, level: u64) {
     c.gpr.rsp = c.gpr.rsp.wrapping_sub(frame);
 }
 
-#[no_mangle]
 pub static LAST_JOB: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static LAST_JOB_FUNC: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static LAST_JOB_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -1618,6 +1617,7 @@ pub static LAST_JOB_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomi
 pub static LAST_GROUP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static LAST_GROUP_RA: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+#[no_mangle]
 pub unsafe extern "C" fn gow_trace_enter(cpu: *mut GowCpu, rva: u32) {
     let c = &mut *cpu;
     let i = (c.call_trace_pos & 31) as usize;
