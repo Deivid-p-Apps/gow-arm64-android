@@ -148,9 +148,7 @@ impl SyncObjects {
             if exclusive {
                 if st.0 == 0 && st.2 == 0 {
                     st.0 = me;
-                    st.1 = 1;
-                    if addr == 0x142d43bb8 {
-                        crate::glog!("[gow.alloccs] acquire me={me} caller_rva=0x{:x}", crate::crashlog::current_rva());
+                    st.1 = 1; caller_rva=0x{:x}", crate::crashlog::current_rva());
                     }
                     return;
                 }
@@ -182,9 +180,7 @@ impl SyncObjects {
             if st.0 == me {
                 st.1 = st.1.saturating_sub(1);
                 if st.1 == 0 {
-                    st.0 = 0;
-                    if addr == 0x142d43bb8 {
-                        crate::glog!("[gow.alloccs] release me={me} caller_rva=0x{:x}", crate::crashlog::current_rva());
+                    st.0 = 0; caller_rva=0x{:x}", crate::crashlog::current_rva());
                     }
                 }
             } else if st.0 != 0 {
