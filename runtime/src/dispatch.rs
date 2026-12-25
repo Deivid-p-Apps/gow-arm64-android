@@ -1611,11 +1611,39 @@ pub unsafe extern "C" fn gow_enter(cpu: *mut GowCpu, frame: u64, level: u64) {
 }
 
 #[no_mangle]
+pub static LAST_JOB: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static LAST_JOB_FUNC: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static LAST_JOB_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static LAST_JOB_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static LAST_GROUP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static LAST_GROUP_RA: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 pub unsafe extern "C" fn gow_trace_enter(cpu: *mut GowCpu, rva: u32) {
     let c = &mut *cpu;
     let i = (c.call_trace_pos & 31) as usize;
     c.call_trace[i] = rva;
     c.call_trace_pos = c.call_trace_pos.wrapping_add(1);
+    // Job lifecycle capture for the wait-help deadlock: remember the
+    // last job executed (f_b33c60, rcx=job, func=[job], counter ptr at
+    // job+0x50) and the last group waited on (f_b35180, rcx=group).
+    // The JOBTRACE sampler prints both; when main spins with
+    // outstanding=1, the last executed job is the one never completed.
+    if rva == 0xb33c60 || rva == 0xb35180 {
+        use std::sync::atomic::Ordering::Relaxed;
+        if rva == 0xb33c60 {
+            let job = c.gpr.rcx;
+            let func = if plausible_mem(job, 8) { *(job as *const u64) & 0xffff_ffff_ffff } else { 0 };
+            let counter = if plausible_mem(job + 0x50, 8) { *((job + 0x50) as *const u64) } else { 0 };
+            LAST_JOB.store(job, Relaxed);
+            LAST_JOB_FUNC.store(func, Relaxed);
+            LAST_JOB_COUNTER.store(counter, Relaxed);
+            LAST_JOB_SEQ.fetch_add(1, Relaxed);
+        } else {
+            LAST_GROUP.store(c.gpr.rcx, Relaxed);
+            let ra = if plausible_mem(c.gpr.rsp, 8) { *(c.gpr.rsp as *const u64) } else { 0 };
+            LAST_GROUP_RA.store(ra.wrapping_sub(c.image_base), Relaxed);
+        }
+    }
     // Wad load state machine trace: f_678aa0 dispatches per-category
     // handlers; level = state 8 / f_673d00 with its own manifest loop.
     if (rva == 0x678aa0 || rva == 0x673d00 || rva == 0x676680 || rva == 0x421040
@@ -3369,7 +3397,13 @@ fn start_sampler(cpu: *mut GowCpu) {
                     // enqueued/completed, +0x5c max priority, +0x68
                     // dispatching. Separates in-flight vs staged vs
                     // orphaned-counter hangs.
-                    let grp = c.gpr.rbx;
+                    let grp = LAST_GROUP.load(std::sync::atomic::Ordering::Relaxed);
+                    crate::glog!("[gow.lastjob] seq={} job=0x{:x} func_rva=0x{:x} counter=0x{:x} group_ra=0x{:x}",
+                        LAST_JOB_SEQ.load(std::sync::atomic::Ordering::Relaxed),
+                        LAST_JOB.load(std::sync::atomic::Ordering::Relaxed),
+                        LAST_JOB_FUNC.load(std::sync::atomic::Ordering::Relaxed).wrapping_sub(c.image_base),
+                        LAST_JOB_COUNTER.load(std::sync::atomic::Ordering::Relaxed),
+                        LAST_GROUP_RA.load(std::sync::atomic::Ordering::Relaxed));
                     let gd = |off: u64| {
                         let a = grp + off;
                         if plausible_read(a, 8) { unsafe { *(a as *const i64) } } else { i64::MIN }
