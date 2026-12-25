@@ -304,13 +304,27 @@ pub unsafe fn call(cpu: *mut GowCpu, func: &str) -> bool {
         "strtok" => strtok_impl(a0, a1),
         "wcstok" => wcstok_impl(a0, a1, a2),
         // --- conversion ---
-        "atoi" | "_strtoi64" => cstr(a0).trim().parse::<i64>().unwrap_or(0) as u64,
+        "atoi" => parse_int_prefix(&cbytes(a0), 10).0 as u64,
+        // strtod/strtol family: the endptr out-param was never written.
+        // luaO_str2num does strtod(s,&end) then checks end!=s && *end==0;
+        // with end left as stack garbage every tonumber() returned nil,
+        // which sent banterzone's requirement parse ("0-15") into its
+        // error path indexing the still-nil zoneObj (line 133).
         "atof" | "strtod" | "strtof" => {
-            let s = cstr(a0);
-            let v: f64 = s.trim().parse().unwrap_or(0.0);
+            let (v, used) = parse_float_prefix(&cbytes(a0));
+            if func != "atof" && plausible_mem(a1, 8) {
+                *(a1 as *mut u64) = a0 + used as u64;
+            }
             if func == "strtof" { (v as f32).to_bits() as u64 } else { v.to_bits() }
         }
-        "strtol" | "strtoul" => cstr(a0).trim().parse::<i64>().unwrap_or(0) as u64,
+        "strtol" | "strtoul" | "_strtoi64" => {
+            let base = if func == "_strtoi64" { 10 } else { a2 as u32 };
+            let (v, used) = parse_int_prefix(&cbytes(a0), base);
+            if plausible_mem(a1, 8) {
+                *(a1 as *mut u64) = a0 + used as u64;
+            }
+            v as u64
+        }
         "_itoa" => {
             // (value, buffer, radix)
             let mut buf = match a2 as u32 { 16 => format!("{:x}", a0 as i64), 8 => format!("{:o}", a0 as i64), _ => format!("{}", a0 as i64) };
@@ -716,6 +730,116 @@ unsafe fn spawn_guest_thread(cpu: *mut GowCpu, start_va: u64, arg: u64, suspende
 /// return an empty string instead of faulting the host: after the engine's
 /// state degraded (build #155) the game called CRT string functions with
 /// pointers like 0x80 — `CStr::from_ptr(0x80)` was the SIGSEGV at 0x80.
+/// strtod prefix parse: returns (value, bytes consumed). Consumed is 0
+/// when no valid number is present (endptr must then equal the input).
+fn parse_float_prefix(s: &[u8]) -> (f64, usize) {
+    let mut i = 0;
+    while i < s.len() && matches!(s[i], b' ' | b'\t' | b'\n' | 11 | 12 | b'\r') { i += 1; }
+    let start = i;
+    if i < s.len() && (s[i] == b'+' || s[i] == b'-') { i += 1; }
+    let rest = &s[i..];
+    let lower: Vec<u8> = rest.iter().take(8).map(|b| b.to_ascii_lowercase()).collect();
+    if lower.starts_with(b"infinity") || lower.starts_with(b"inf") {
+        let n = if lower.starts_with(b"infinity") { 8 } else { 3 };
+        let v = if start < s.len() && s[start] == b'-' { f64::NEG_INFINITY } else { f64::INFINITY };
+        return (v, i + n);
+    }
+    if lower.starts_with(b"nan") {
+        return (f64::NAN, i + 3);
+    }
+    // Hex float: 0x<hex>[.<hex>][p<exp>]
+    if rest.len() > 2 && rest[0] == b'0' && (rest[1] == b'x' || rest[1] == b'X') {
+        let mut j = i + 2;
+        let mut mant = 0f64;
+        let mut digits = 0usize;
+        while j < s.len() && (s[j] as char).is_ascii_hexdigit() {
+            mant = mant * 16.0 + (s[j] as char).to_digit(16).unwrap() as f64;
+            j += 1; digits += 1;
+        }
+        if j < s.len() && s[j] == b'.' {
+            let mut k = j + 1;
+            let mut frac = 0f64;
+            let mut scale = 1f64;
+            while k < s.len() && (s[k] as char).is_ascii_hexdigit() {
+                scale /= 16.0;
+                frac += (s[k] as char).to_digit(16).unwrap() as f64 * scale;
+                k += 1; digits += 1;
+            }
+            if digits > 0 { mant += frac; j = k; }
+        }
+        if digits == 0 {
+            // "0x" with no hex digits parses as plain 0.
+            return (0.0, i + 1);
+        }
+        if j < s.len() && (s[j] == b'p' || s[j] == b'P') {
+            let mut k = j + 1;
+            let mut neg = false;
+            if k < s.len() && (s[k] == b'+' || s[k] == b'-') { neg = s[k] == b'-'; k += 1; }
+            let estart = k;
+            let mut e = 0i32;
+            while k < s.len() && s[k].is_ascii_digit() { e = e * 10 + (s[k] - b'0') as i32; k += 1; }
+            if k > estart {
+                mant *= 2f64.powi(if neg { -e } else { e });
+                j = k;
+            }
+        }
+        if start < s.len() && s[start] == b'-' { mant = -mant; }
+        return (mant, j);
+    }
+    let mut j = i;
+    let mut digits = 0usize;
+    while j < s.len() && s[j].is_ascii_digit() { j += 1; digits += 1; }
+    if j < s.len() && s[j] == b'.' {
+        let mut k = j + 1;
+        let mut frac_digits = 0usize;
+        while k < s.len() && s[k].is_ascii_digit() { k += 1; frac_digits += 1; }
+        if digits > 0 || frac_digits > 0 {
+            digits += frac_digits;
+            j = k;
+        }
+    }
+    if digits == 0 { return (0.0, 0); }
+    if j < s.len() && (s[j] == b'e' || s[j] == b'E') {
+        let mut k = j + 1;
+        if k < s.len() && (s[k] == b'+' || s[k] == b'-') { k += 1; }
+        let estart = k;
+        while k < s.len() && s[k].is_ascii_digit() { k += 1; }
+        if k > estart { j = k; }
+    }
+    let text = std::str::from_utf8(&s[start..j]).unwrap_or("0");
+    (text.parse::<f64>().unwrap_or(0.0), j)
+}
+
+/// strtol prefix parse with base 0 (auto 0x/octal) or 2..=36.
+fn parse_int_prefix(s: &[u8], base: u32) -> (i64, usize) {
+    let mut i = 0;
+    while i < s.len() && matches!(s[i], b' ' | b'\t' | b'\n' | 11 | 12 | b'\r') { i += 1; }
+    let mut neg = false;
+    if i < s.len() && (s[i] == b'+' || s[i] == b'-') { neg = s[i] == b'-'; i += 1; }
+    let mut base = base;
+    if (base == 0 || base == 16) && i + 2 < s.len() + 1 && i + 1 < s.len()
+        && s[i] == b'0' && (s[i + 1] == b'x' || s[i + 1] == b'X')
+        && i + 2 < s.len() && (s[i + 2] as char).is_ascii_hexdigit()
+    {
+        base = 16;
+        i += 2;
+    } else if base == 0 {
+        base = if i < s.len() && s[i] == b'0' { 8 } else { 10 };
+    }
+    if !(2..=36).contains(&base) { return (0, 0); }
+    let start_digits = i;
+    let mut v: i128 = 0;
+    while i < s.len() {
+        match (s[i] as char).to_digit(base) {
+            Some(d) => { v = v.saturating_mul(base as i128).saturating_add(d as i128); i += 1; }
+            None => break,
+        }
+    }
+    if i == start_digits { return (0, 0); }
+    let v = if neg { -v } else { v };
+    (v.clamp(i64::MIN as i128, i64::MAX as i128) as i64, i)
+}
+
 fn cbytes(ptr: u64) -> Vec<u8> {
     if !plausible_mem(ptr, 1) { return Vec::new(); }
     unsafe {
@@ -1156,6 +1280,23 @@ mod printf_tests {
         assert_eq!(super::strspn_len(b"abc", b"xyz"), 0);
         assert_eq!(super::strcspn_len(b"zone;rest", b";,"), 4);
         assert_eq!(super::strcspn_len(b"zone", b";"), 4);
+    }
+
+    #[test]
+    fn strtod_endptr_prefix() {
+        // luaO_str2num: strtod(s,&end); fail if end==s or *end!=0.
+        // Endptr was never written, so tonumber("0")/tonumber("15") in
+        // banterzone's "0-15" requirement parse both came back nil.
+        assert_eq!(super::parse_float_prefix(b"0"), (0.0, 1));
+        assert_eq!(super::parse_float_prefix(b"15"), (15.0, 2));
+        assert_eq!(super::parse_float_prefix(b"  -2.5e2x"), (-250.0, 8));
+        assert_eq!(super::parse_float_prefix(b"abc"), (0.0, 0));
+        assert_eq!(super::parse_float_prefix(b"0x10"), (16.0, 4));
+        assert_eq!(super::parse_float_prefix(b".5"), (0.5, 2));
+        assert_eq!(super::parse_int_prefix(b"0x1f;", 0), (31, 4));
+        assert_eq!(super::parse_int_prefix(b"010", 0), (8, 3));
+        assert_eq!(super::parse_int_prefix(b" -42abc", 10), (-42, 4));
+        assert_eq!(super::parse_int_prefix(b"zz", 10), (0, 0));
     }
 
     #[test]
