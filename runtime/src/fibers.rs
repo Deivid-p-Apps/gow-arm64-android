@@ -224,6 +224,14 @@ pub unsafe fn switch(cpu: *mut GowCpu, target: u64) {
         }
     }
     // Hand off: let the target run, then block until someone grants us again.
+    if std::env::var_os("GOW_FIBERTRACE").is_some() {
+        let (parked, wake) = {
+            let t = tc.turn.lock().unwrap_or_else(|e| e.into_inner());
+            (t.parked, t.wake)
+        };
+        crate::glog!("[gow.fiber] switch from=0x{my_handle:x} to=0x{target:x} target_parked={parked} target_wake={wake} caller_rva=0x{:x}",
+            crate::crashlog::current_rva());
+    }
     tc.grant();
     my_ctl.wait_turn();
 }
