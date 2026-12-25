@@ -61,13 +61,18 @@ struct Ctl {
 struct Turn {
     parked: bool,
     wake: bool,
+    /// The fiber is inside switch(), about to park in wait_turn but not
+    /// there yet. A grant back to it must not be dropped as "running":
+    /// target fiber can run and yield back before the switcher parks,
+    /// and dropping that grant parks both sides forever (run 233).
+    switching_out: bool,
 }
 
 impl Ctl {
     /// Created fiber: parked until first switched to, even if the grant
     /// lands before its host thread reaches wait_turn.
     fn new() -> Self {
-        Self { turn: Mutex::new(Turn { parked: true, wake: false }), cv: Condvar::new(), return_to: AtomicU64::new(0), cpu: AtomicU64::new(0), is_convert: std::sync::atomic::AtomicBool::new(false) }
+        Self { turn: Mutex::new(Turn { parked: true, wake: false, switching_out: false }), cv: Condvar::new(), return_to: AtomicU64::new(0), cpu: AtomicU64::new(0), is_convert: std::sync::atomic::AtomicBool::new(false) }
     }
 
     /// Converted thread fiber: the thread is running, not parked.
@@ -83,9 +88,11 @@ impl Ctl {
         if t.wake {
             t.wake = false;
             t.parked = false;
+            t.switching_out = false;
             return;
         }
         t.parked = true;
+        t.switching_out = false;
         while !t.wake {
             t = self.cv.wait(t).unwrap_or_else(|e| e.into_inner());
         }
@@ -98,7 +105,7 @@ impl Ctl {
     /// to short-circuit the target's next switch.
     fn grant(&self) {
         let mut t = self.turn.lock().unwrap_or_else(|e| e.into_inner());
-        if t.parked && !t.wake {
+        if (t.parked || t.switching_out) && !t.wake {
             t.wake = true;
             self.cv.notify_all();
         }
@@ -232,6 +239,7 @@ pub unsafe fn switch(cpu: *mut GowCpu, target: u64) {
         crate::glog!("[gow.fiber] switch from=0x{my_handle:x} to=0x{target:x} target_parked={parked} target_wake={wake} caller_rva=0x{:x}",
             crate::crashlog::current_rva());
     }
+    my_ctl.turn.lock().unwrap_or_else(|e| e.into_inner()).switching_out = true;
     tc.grant();
     my_ctl.wait_turn();
 }
@@ -265,6 +273,16 @@ mod tests {
             "wait_turn consumed a stale grant");
         b.grant();
         assert!(rx.recv_timeout(Duration::from_secs(2)).is_ok());
+    }
+
+    #[test]
+    fn grant_back_to_switching_out_fiber_is_not_dropped() {
+        // Run 233: A switches to B; B yields back before A parks.
+        // The grant to A (switching_out, not yet parked) must wake A.
+        let a = Ctl::new_running();
+        a.turn.lock().unwrap().switching_out = true;
+        a.grant();
+        a.wait_turn(); // must return immediately, not park forever
     }
 
     #[test]
