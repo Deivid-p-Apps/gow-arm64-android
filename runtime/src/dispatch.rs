@@ -3529,6 +3529,7 @@ pub unsafe extern "C" fn gow_run(cpu: *mut GowCpu, entry_rva: u32) {
     crate::crashlog::set_current_cpu(cpu);
     start_sampler(cpu);
     let outermost = (*cpu).call_depth == 0;
+    (*cpu).call_depth += 1;
     if outermost { cpu_register(cpu); }
     let c = &mut *cpu;
     // The registry is process-global and immutable, but a nested `gow_run`
@@ -3570,6 +3571,7 @@ pub unsafe extern "C" fn gow_run(cpu: *mut GowCpu, entry_rva: u32) {
             break;
         }
     }
+    (*cpu).call_depth -= 1;
     if outermost && !is_sampler_cpu(cpu) { cpu_unregister(cpu); }
 }
 
