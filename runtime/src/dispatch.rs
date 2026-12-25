@@ -3363,6 +3363,23 @@ fn start_sampler(cpu: *mut GowCpu) {
                         let a = c.image_base + rva;
                         if plausible_read(a, 4) { unsafe { *(a as *const i32) } } else { i32::MIN }
                     };
+                    // Job-group dump: when main spins in the wait-help
+                    // (f_b35180/f_b33f50), rbx holds the group object;
+                    // +0x10 staged, +0x20 outstanding, +0x28/+0x2c
+                    // enqueued/completed, +0x5c max priority, +0x68
+                    // dispatching. Separates in-flight vs staged vs
+                    // orphaned-counter hangs.
+                    let grp = c.gpr.rbx;
+                    let gd = |off: u64| {
+                        let a = grp + off;
+                        if plausible_read(a, 8) { unsafe { *(a as *const i64) } } else { i64::MIN }
+                    };
+                    let gd32 = |off: u64| {
+                        let a = grp + off;
+                        if plausible_read(a, 4) { unsafe { *(a as *const i32) } } else { i32::MIN }
+                    };
+                    crate::glog!("[gow.group] grp=0x{grp:x} staged10={} out20={} enq28={} done2c={} prio5c={} disp68={}",
+                        gd(0x10), gd(0x20), gd32(0x28), gd32(0x2c), gd32(0x5c), gd32(0x68));
                     crate::glog!("[gow.jobs] workers={} wake={} total={} lvl0={} lvl1={} render_sub={} render_pres={} done_sub={} done_cons={} fence10={} fence20={} fence68={} fence28={} fence2c={}",
                         rd(0x238d700), rd32(0x238d750), rd(0x238d760), rd(0x238d768), rd(0x238d770),
                         rd32(0x2d50670), rd32(0x2d50680), rd32(0x2d5066c), rd32(0x2d50668),
