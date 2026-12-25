@@ -52,6 +52,8 @@ struct Ctl {
     /// registration (allocator pool index at TLS+0xc) must follow the
     /// switch, not stay with the fiber's birth thread.
     cpu: AtomicU64,
+    /// Lock-ownership identity carried with the baton (see threads::lock_tid).
+    lock_tid: AtomicU64,
     /// ConvertThreadToFiber cell: its CPU *is* a thread CPU, whose TLS
     /// array must never be overwritten by an incoming switch.
     is_convert: std::sync::atomic::AtomicBool,
@@ -72,7 +74,7 @@ impl Ctl {
     /// Created fiber: parked until first switched to, even if the grant
     /// lands before its host thread reaches wait_turn.
     fn new() -> Self {
-        Self { turn: Mutex::new(Turn { parked: true, wake: false, switching_out: false }), cv: Condvar::new(), return_to: AtomicU64::new(0), cpu: AtomicU64::new(0), is_convert: std::sync::atomic::AtomicBool::new(false) }
+        Self { turn: Mutex::new(Turn { parked: true, wake: false, switching_out: false }), cv: Condvar::new(), return_to: AtomicU64::new(0), cpu: AtomicU64::new(0), lock_tid: AtomicU64::new(0), is_convert: std::sync::atomic::AtomicBool::new(false) }
     }
 
     /// Converted thread fiber: the thread is running, not parked.
@@ -166,6 +168,7 @@ pub unsafe fn create(cpu: *mut GowCpu, start_rva: u64, param: u64) -> u64 {
         (*cp).gpr.rcx = param;
         set_current(handle, ctl.clone());
         ctl.wait_turn(); // parked until the scheduler first switches to us
+        crate::threads::set_lock_tid(ctl.lock_tid.load(Ordering::Relaxed));
         crate::glog!("[gow.fiber] run start_rva=0x{rva:x} param=0x{param:x} handle=0x{handle:x}");
         crate::dispatch::gow_run(cp, rva);
         crate::glog!("[gow.fiber] returned start_rva=0x{rva:x} handle=0x{handle:x}");
@@ -240,8 +243,12 @@ pub unsafe fn switch(cpu: *mut GowCpu, target: u64) {
             crate::crashlog::current_rva());
     }
     my_ctl.turn.lock().unwrap_or_else(|e| e.into_inner()).switching_out = true;
+    let lt = crate::threads::lock_tid();
+    my_ctl.lock_tid.store(lt, Ordering::Relaxed);
+    tc.lock_tid.store(lt, Ordering::Relaxed);
     tc.grant();
     my_ctl.wait_turn();
+    crate::threads::set_lock_tid(my_ctl.lock_tid.load(Ordering::Relaxed));
 }
 
 /// ConvertFiberToThread: the calling thread leaves fiber mode; a later

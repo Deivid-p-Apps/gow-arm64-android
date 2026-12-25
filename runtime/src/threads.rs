@@ -665,11 +665,30 @@ mod tests {
 }
 
 
-fn current_tid() -> u64 {
-    use std::sync::atomic::AtomicU64;
-    static NEXT: AtomicU64 = AtomicU64::new(1);
-    thread_local! {
-        static TID: u64 = NEXT.fetch_add(1, Ordering::Relaxed);
+thread_local! {
+    /// Lock-ownership identity. Fibers share the OS thread in Windows,
+    /// so CRITICAL_SECTION recursion follows the fiber baton, not the
+    /// host thread (each guest fiber has its own host thread here).
+    /// fibers::switch transfers this identity to the target.
+    static LOCK_TID: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+pub fn lock_tid() -> u64 {
+    LOCK_TID.with(|t| {
+        let v = t.get();
+        if v != 0 { return v; }
+        let n = crate::win32::alloc_tid();
+        t.set(n);
+        n
+    })
+}
+
+pub fn set_lock_tid(v: u64) {
+    if v != 0 {
+        LOCK_TID.with(|t| t.set(v));
     }
-    TID.with(|t| *t)
+}
+
+fn current_tid() -> u64 {
+    lock_tid()
 }
