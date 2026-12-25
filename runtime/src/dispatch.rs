@@ -1231,6 +1231,10 @@ pub unsafe extern "C" fn gow_xmm_psub(cpu: *mut GowCpu, dst: i32, src: i32, size
     let b = c.xmm[src as usize].0;
     let a = &mut c.xmm[dst as usize].0;
     match size {
+        1 | 2 => { for w in 0..2 { let (x, y) = (a[w].to_le_bytes(), b[w].to_le_bytes()); let mut o = [0u8;8];
+            if size == 1 { for i in 0..8 { o[i] = x[i].wrapping_sub(y[i]); } }
+            else { for i in 0..4 { let xi=u16::from_le_bytes([x[i*2],x[i*2+1]]); let yi=u16::from_le_bytes([y[i*2],y[i*2+1]]); o[i*2..i*2+2].copy_from_slice(&xi.wrapping_sub(yi).to_le_bytes()); } }
+            a[w]=u64::from_le_bytes(o); } }
         4 => { a[0] = (a[0] as u32).wrapping_sub(b[0] as u32) as u64 | (((a[0]>>32) as u32).wrapping_sub((b[0]>>32) as u32) as u64) << 32; a[1] = (a[1] as u32).wrapping_sub(b[1] as u32) as u64 | (((a[1]>>32) as u32).wrapping_sub((b[1]>>32) as u32) as u64) << 32; }
         8 => { a[0] = a[0].wrapping_sub(b[0]); a[1] = a[1].wrapping_sub(b[1]); }
         _ => {}
@@ -1242,6 +1246,10 @@ pub unsafe extern "C" fn gow_xmm_pcmpeq(cpu: *mut GowCpu, dst: i32, src: i32, si
     let b = c.xmm[src as usize].0;
     let a = &mut c.xmm[dst as usize].0;
     match size {
+        1 | 2 => { for w in 0..2 { let (x, y) = (a[w].to_le_bytes(), b[w].to_le_bytes()); let mut o = [0u8;8];
+            if size == 1 { for i in 0..8 { o[i] = if x[i]==y[i] {0xff} else {0}; } }
+            else { for i in 0..4 { let eq = x[i*2]==y[i*2] && x[i*2+1]==y[i*2+1]; o[i*2]=if eq {0xff} else {0}; o[i*2+1]=o[i*2]; } }
+            a[w]=u64::from_le_bytes(o); } }
         4 => { let m0 = if (a[0] as u32)==(b[0] as u32) {0xffff_ffffu64} else {0}; let m1 = if ((a[0]>>32) as u32)==((b[0]>>32) as u32) {0xffff_ffffu64} else {0}; a[0]=m0|(m1<<32); let m0 = if (a[1] as u32)==(b[1] as u32) {0xffff_ffffu64} else {0}; let m1 = if ((a[1]>>32) as u32)==((b[1]>>32) as u32) {0xffff_ffffu64} else {0}; a[1]=m0|(m1<<32); }
         _ => {}
     }
@@ -2789,7 +2797,8 @@ pub unsafe extern "C" fn gow_xmm_sqrt(cpu: *mut GowCpu, dst: i32, is_double: u32
         for i in 0..(if scalar != 0 { 1 } else { 2 }) { a[i] = f64::from_bits(a[i]).sqrt().to_bits(); }
     } else {
         let lanes = lanes32!(*a);
-        let mut out = [0u64; 4];
+        // SQRTSS preserves lanes 1..3 (old code zeroed them).
+        let mut out = [lanes[0] as u64, lanes[1] as u64, lanes[2] as u64, lanes[3] as u64];
         for i in 0..(if scalar != 0 { 1 } else { 4 }) { out[i] = f32::from_bits(lanes[i]).sqrt().to_bits() as u64; }
         a[0] = out[0] | (out[1] << 32); a[1] = out[2] | (out[3] << 32);
     }
@@ -2865,16 +2874,24 @@ pub unsafe extern "C" fn gow_xmm_movlh(cpu: *mut GowCpu, dst: i32, src: i32) {
     c.xmm[dst as usize].0[1] = s;
 }
 
+fn shufps_lanes(a: [u64; 2], b: [u64; 2], imm: u32) -> [u64; 2] {
+    // SHUFPS: lanes 0,1 select from dst, lanes 2,3 select from src.
+    // The old pick() took all four from dst when dst != src.
+    let x = lanes32!(a);
+    let y = lanes32!(b);
+    let r0 = x[(imm & 3) as usize] as u64;
+    let r1 = x[((imm >> 2) & 3) as usize] as u64;
+    let r2 = y[((imm >> 4) & 3) as usize] as u64;
+    let r3 = y[((imm >> 6) & 3) as usize] as u64;
+    [r0 | (r1 << 32), r2 | (r3 << 32)]
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn gow_xmm_shufps(cpu: *mut GowCpu, dst: i32, src: i32, imm: u32) {
     let c = &mut *cpu;
-    let a = lanes32!(c.xmm[dst as usize].0);
-    let b = lanes32!(c.xmm[src as usize].0);
-    let pick = |sel: u32| -> u32 { if sel < 4 { a[sel as usize] } else { b[(sel - 4) as usize] } };
-    let r0 = pick(imm & 3); let r1 = pick((imm >> 2) & 3);
-    let r2 = pick((imm >> 4) & 3); let r3 = pick((imm >> 6) & 3);
-    c.xmm[dst as usize].0[0] = r0 as u64 | (r1 as u64) << 32;
-    c.xmm[dst as usize].0[1] = r2 as u64 | (r3 as u64) << 32;
+    let a = c.xmm[dst as usize].0;
+    let b = c.xmm[src as usize].0;
+    c.xmm[dst as usize].0 = shufps_lanes(a, b, imm);
 }
 #[no_mangle]
 pub unsafe extern "C" fn gow_xmm_shufpd(cpu: *mut GowCpu, dst: i32, src: i32, imm: u32) {
@@ -2975,8 +2992,9 @@ pub unsafe extern "C" fn gow_xmm_movd(cpu: *mut GowCpu, xreg: i32, dir: u32, mov
 #[no_mangle]
 pub unsafe extern "C" fn gow_xmm_from_gpr(cpu: *mut GowCpu, xreg: i32, val: u64, movq: u32) {
     let c = &mut *cpu;
+    // MOVD/MOVQ to XMM zero the upper bits.
     if movq != 0 { c.xmm[xreg as usize].0 = [val, 0]; }
-    else { c.xmm[xreg as usize].0[0] = (c.xmm[xreg as usize].0[0] & 0xffff_ffff_0000_0000) | (val & 0xffff_ffff); }
+    else { c.xmm[xreg as usize].0 = [val & 0xffff_ffff, 0]; }
 }
 #[no_mangle]
 pub unsafe extern "C" fn gow_xmm_to_gpr(cpu: *mut GowCpu, xreg: i32, movq: u32, dst_idx: u32) {
@@ -3048,7 +3066,7 @@ pub unsafe extern "C" fn gow_xmm_lane0(cpu: *mut GowCpu, reg: i32) -> u64 {
 pub unsafe extern "C" fn gow_xmm_movd_reg(cpu: *mut GowCpu, dst: i32, src: i32, movq: u32) {
     let c = &mut *cpu;
     if movq != 0 { c.xmm[dst as usize].0 = [c.xmm[src as usize].0[0], 0]; }
-    else { c.xmm[dst as usize].0[0] = (c.xmm[dst as usize].0[0] & 0xffff_ffff_0000_0000) | (c.xmm[src as usize].0[0] & 0xffff_ffff); }
+    else { c.xmm[dst as usize].0 = [c.xmm[src as usize].0[0] & 0xffff_ffff, 0]; }
 }
 
 fn movmsk_ps(v: [u64; 2]) -> u64 {
@@ -3376,6 +3394,20 @@ mod jmp_stub_tests {
         assert_eq!(super::movmsk_ps([0x8000_0000_0000_0000, 0]), 0b0010);
         assert_eq!(super::movmsk_ps([0, 0x8000_0000_0000_0000]), 0b1000);
         assert_eq!(super::movmsk_ps([0, 0]), 0);
+    }
+
+    #[test]
+    fn shufps_high_lanes_come_from_src() {
+        // Regression: lanes 2,3 were selected from dst (43,710 call sites
+        // with dst != src in the lifted game).
+        let a = [0x1111_1111_0000_0000, 0x3333_3333_2222_2222];
+        let b = [0xbbbb_bbbb_aaaa_aaaa, 0xdddd_dddd_cccc_cccc];
+        // imm 0xe4 = identity shuffle: [a0,a1,b2,b3]
+        assert_eq!(super::shufps_lanes(a, b, 0xe4),
+            [0x1111_1111_0000_0000, 0xdddd_dddd_cccc_cccc]);
+        // imm 0x00: [a0,a0,b0,b0]
+        assert_eq!(super::shufps_lanes(a, b, 0x00),
+            [0x0000_0000_0000_0000, 0xaaaa_aaaa_aaaa_aaaa]);
     }
 
     #[test]

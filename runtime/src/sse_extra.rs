@@ -11,21 +11,15 @@ pub unsafe extern "C" fn gow_xmm_pack(cpu: *mut GowCpu, dst: i32, src: i32, elem
     let mut out = [0u8; 16];
     match elem {
         1 => {
-            // packsswb/packuswb: 8 x i16 -> 8 x i8 per half
-            for half in 0..2 {
-                let av = if half == 0 { a[0] } else { a[1] };
-                let bv = if half == 0 { b[0] } else { b[1] };
-                let ab = av.to_le_bytes();
-                let bb = bv.to_le_bytes();
-                let off = half * 8;
-                for i in 0..4 {
-                    let x = i16::from_le_bytes([ab[i * 2], ab[i * 2 + 1]]);
-                    out[off + i] = if signed_ != 0 { x.clamp(-128, 127) as i8 as u8 } else { x.clamp(0, 255) as u8 };
-                }
-                for i in 0..4 {
-                    let x = i16::from_le_bytes([bb[i * 2], bb[i * 2 + 1]]);
-                    out[off + 4 + i] = if signed_ != 0 { x.clamp(-128, 127) as i8 as u8 } else { x.clamp(0, 255) as u8 };
-                }
+            // packsswb/packuswb: 8 x i16 from dst -> low 8 bytes,
+            // 8 x i16 from src -> high 8 bytes (old code interleaved halves).
+            let ab = [a[0].to_le_bytes(), a[1].to_le_bytes()].concat();
+            let bb = [b[0].to_le_bytes(), b[1].to_le_bytes()].concat();
+            for i in 0..8 {
+                let x = i16::from_le_bytes([ab[i * 2], ab[i * 2 + 1]]);
+                out[i] = if signed_ != 0 { x.clamp(-128, 127) as i8 as u8 } else { x.clamp(0, 255) as u8 };
+                let y = i16::from_le_bytes([bb[i * 2], bb[i * 2 + 1]]);
+                out[8 + i] = if signed_ != 0 { y.clamp(-128, 127) as i8 as u8 } else { y.clamp(0, 255) as u8 };
             }
         }
         2 => {
@@ -186,7 +180,11 @@ pub unsafe extern "C" fn gow_xmm_pshuf_hw(cpu: *mut GowCpu, dst: i32, sel: u32, 
         let v = (w >> (16 * s)) & 0xffff;
         out |= v << (16 * i);
     }
-    if hi { a[1] = (a[1] & 0xffff_ffff_0000_0000) | out; } else { a[0] = (a[0] & 0xffff_ffff_0000_0000) | out; }
+    // PSHUFLW shuffles only the low 4 words (high 4 unchanged);
+    // PSHUFHW only the high 4. Old code ORed the shuffled half over the
+    // preserved half.
+    let _ = hi;
+    a[idx] = out;
 }
 
 /// pextrw/pinsrw helper: extract/insert a 16-bit lane.
@@ -214,7 +212,7 @@ pub unsafe extern "C" fn gow_xmm_pmovsx(cpu: *mut GowCpu, dst: i32, src: i32, si
         let byte = sb[i];
         out[i] = match size {
             1 => if sign != 0 { (byte as i8) as i32 as u32 } else { byte as u32 },
-            2 => { let v = u16::from_le_bytes([sb[i], sb[i + 1]]); if sign != 0 { (v as i16) as i32 as u32 } else { v as u32 } }
+            2 => { let v = u16::from_le_bytes([sb[i * 2], sb[i * 2 + 1]]); if sign != 0 { (v as i16) as i32 as u32 } else { v as u32 } }
             _ => 0,
         };
     }
@@ -327,6 +325,7 @@ pub unsafe extern "C" fn gow_xmm_insertps(cpu: *mut GowCpu, dst: i32, src: i32, 
     let src_lane = ((imm >> 6) & 3) as usize;
     let dst_lane = ((imm >> 4) & 3) as usize;
     o[dst_lane] = b[src_lane];
+    for i in 0..4 { if imm & (1 << i) != 0 { o[i] = 0; } }
     c.xmm[dst as usize].0[0] = o[0] as u64 | (o[1] as u64) << 32;
     c.xmm[dst as usize].0[1] = o[2] as u64 | (o[3] as u64) << 32;
 }
