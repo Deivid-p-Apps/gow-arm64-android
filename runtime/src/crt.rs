@@ -955,6 +955,15 @@ fn cstr(ptr: u64) -> String {
     }
 }
 
+/// CRT comparators (qsort/bsearch) return `int` in EAX. The guest writes
+/// eax=-1 zero-extended (rax=0x00000000ffffffff); reading rax as i64 made
+/// every negative result +4294967295, so bsearch never went left and
+/// qsort never broke on -1. Attribute LUT lookups (usePlayer/useSon in
+/// banterzone) silently missed and delivered nil.
+fn guest_cmp_result(rax: u64) -> i64 {
+    (rax as u32 as i32) as i64
+}
+
 /// Call a guest function (by absolute VA) with two args, returning its RAX as
 /// i64. Used by qsort's comparator callback.
 unsafe fn call_guest_i64(cpu: *mut GowCpu, va: u64, a: u64, b: u64) -> i64 {
@@ -966,7 +975,7 @@ unsafe fn call_guest_i64(cpu: *mut GowCpu, va: u64, a: u64, b: u64) -> i64 {
     c.gpr.rcx = a;
     c.gpr.rdx = b;
     crate::dispatch::gow_run(cpu, rva);
-    let r = c.gpr.rax as i64;
+    let r = guest_cmp_result(c.gpr.rax);
     c.gpr = save;
     r
 }
@@ -982,7 +991,7 @@ unsafe fn call_guest_i64_3(cpu: *mut GowCpu, va: u64, a: u64, b: u64, d: u64) ->
     c.gpr.rdx = b;
     c.gpr.r8 = d;
     crate::dispatch::gow_run(cpu, rva);
-    let r = c.gpr.rax as i64;
+    let r = guest_cmp_result(c.gpr.rax);
     c.gpr = save;
     r
 }
@@ -1297,6 +1306,24 @@ mod printf_tests {
         assert_eq!(super::parse_int_prefix(b"010", 0), (8, 3));
         assert_eq!(super::parse_int_prefix(b" -42abc", 10), (-42, 4));
         assert_eq!(super::parse_int_prefix(b"zz", 10), (0, 0));
+    }
+
+    #[test]
+    fn guest_comparator_eax_sign() {
+        // mov eax,-1 zero-extends: rax=0xffffffff must read as -1, not
+        // +4294967295 (bsearch LUT lookups for usePlayer/useSon missed).
+        assert_eq!(super::guest_cmp_result(0x0000_0000_ffff_ffff), -1);
+        assert_eq!(super::guest_cmp_result(0), 0);
+        assert_eq!(super::guest_cmp_result(1), 1);
+        // bsearch driven by eax-style results finds every entry.
+        let table = [3i64, 7, 11, 19, 42, 100];
+        for (i, &v) in table.iter().enumerate() {
+            let idx = super::bsearch_index(table.len(), |m| {
+                let r = (v > table[m]) as i32 - (v < table[m]) as i32;
+                super::guest_cmp_result(r as u32 as u64)
+            });
+            assert_eq!(idx, Some(i));
+        }
     }
 
     #[test]
