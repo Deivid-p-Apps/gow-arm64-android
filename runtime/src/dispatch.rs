@@ -1712,6 +1712,21 @@ pub unsafe extern "C" fn gow_trace_enter(cpu: *mut GowCpu, rva: u32) {
     }
     // Audio DSP loop trace: f_c4f2d0 dispatch while desc frames > voice
     // pos; degenerate voice spins under allocator CS (run 241).
+    if rva == 0xc4f2d0 {
+        // Anti-deadlock: resampler step <= 0 (degenerate ratio/pitch)
+        // produces 0 frames forever under the audio CS, wedging jobs.
+        // Clamp to the game's own minimum sentinel magnitude.
+        let state = c.gpr.rcx;
+        if plausible_mem(state + 0x38, 4) {
+            let step = *((state + 0x34) as *const i32);
+            if step <= 0 {
+                crate::glog!("[gow.dsp] clamp step {step} -> 1 state=0x{state:x} ratio_bits=0x{:x}",
+                    *((state + 0x54) as *const u32));
+                *((state + 0x34) as *mut i32) = 1;
+                *((state + 0x38) as *mut i32) = 1;
+            }
+        }
+    }
     if rva == 0xc4f2d0 || rva == 0xc60f40 {
         use std::sync::atomic::Ordering::Relaxed;
         static DSP_N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
