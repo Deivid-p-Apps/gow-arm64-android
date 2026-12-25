@@ -1710,6 +1710,23 @@ pub unsafe extern "C" fn gow_trace_enter(cpu: *mut GowCpu, rva: u32) {
             LAST_GROUP_RA.store(ra.wrapping_sub(c.image_base), Relaxed);
         }
     }
+    // Audio DSP loop trace: f_c4f2d0 dispatch while desc frames > voice
+    // pos; degenerate voice spins under allocator CS (run 241).
+    if rva == 0xc4f2d0 || rva == 0xc60f40 {
+        use std::sync::atomic::Ordering::Relaxed;
+        static DSP_N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = DSP_N.fetch_add(1, Relaxed);
+        if n < 20 || n % 100000 == 0 {
+            let rd = |a: u64| -> u64 { if plausible_mem(a, 8) { *(a as *const u64) } else { 0 } };
+            let rd4 = |a: u64| -> u64 { if plausible_mem(a, 4) { *(a as *const u32) as u64 } else { 0 } };
+            let rd2 = |a: u64| -> u64 { if plausible_mem(a, 2) { *(a as *const u16) as u64 } else { 0 } };
+            let (rcx, rdx, r8, r9) = (c.gpr.rcx, c.gpr.rdx, c.gpr.r8, c.gpr.r9);
+            crate::glog!("[gow.dsp] n={n} rva=0x{rva:x} rcx=0x{rcx:x} rdx=0x{rdx:x} r8=0x{r8:x} r9=0x{r9:x} rcx_q=[0x{:x} 0x{:x} 0x{:x}] rdx_f=[0x{:x} 0x{:x} 0x{:x} 0x{:x} 0x{:x} 0x{:x}] desc12=0x{:x}",
+                rd(rcx), rd(rcx+8), rd(rcx+0x10),
+                rd4(rdx+0x2c), rd4(rdx+0x30), rd4(rdx+0x34), rd4(rdx+0x44), rd4(rdx+0x50), rd4(rdx+0x5c),
+                rd2(rd(rcx)+0x12));
+        }
+    }
     // Wad load state machine trace: f_678aa0 dispatches per-category
     // handlers; level = state 8 / f_673d00 with its own manifest loop.
     if (rva == 0x678aa0 || rva == 0x673d00 || rva == 0x676680 || rva == 0x421040
