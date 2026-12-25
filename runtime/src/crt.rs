@@ -130,7 +130,46 @@ pub unsafe fn call(cpu: *mut GowCpu, func: &str) -> bool {
             }
             0
         }
-        "wcsncpy_s" | "wcscpy_s" | "wcsncat_s" | "wcscat_s" | "strncat_s" | "strcat_s" => 0,
+        // These _s copy/cat variants were return-0 stubs that copied
+        // nothing: destination buffers stayed empty/zeroed.
+        "wcscpy_s" | "wcsncpy_s" => {
+            // wcscpy_s(dest, destsz, src); wcsncpy_s(dest, destsz, src, count)
+            let destsz = a1 as usize;
+            let count = if func == "wcsncpy_s" { a3 as usize } else { usize::MAX };
+            let units: Vec<u16> = wcstr(a2).encode_utf16().take(count).collect();
+            let k = units.len().min(destsz.saturating_sub(1));
+            if destsz > 0 && plausible_mem(a0, (k as u64 + 1) * 2) {
+                for i in 0..k { *((a0 + i as u64 * 2) as *mut u16) = units[i]; }
+                *((a0 + k as u64 * 2) as *mut u16) = 0;
+            }
+            0
+        }
+        "wcscat_s" | "wcsncat_s" => {
+            let destsz = a1 as usize;
+            let count = if func == "wcsncat_s" { a3 as usize } else { usize::MAX };
+            let cur: Vec<u16> = wcstr(a0).encode_utf16().collect();
+            let add: Vec<u16> = wcstr(a2).encode_utf16().take(count).collect();
+            let room = destsz.saturating_sub(1).saturating_sub(cur.len());
+            let k = add.len().min(room);
+            if plausible_mem(a0, (cur.len() + k + 1) as u64 * 2) {
+                for i in 0..k { *((a0 + (cur.len() + i) as u64 * 2) as *mut u16) = add[i]; }
+                *((a0 + (cur.len() + k) as u64 * 2) as *mut u16) = 0;
+            }
+            0
+        }
+        "strcat_s" | "strncat_s" => {
+            let destsz = a1 as usize;
+            let count = if func == "strncat_s" { a3 as usize } else { usize::MAX };
+            let cur = cbytes(a0);
+            let add: Vec<u8> = cbytes(a2).into_iter().take(count).collect();
+            let room = destsz.saturating_sub(1).saturating_sub(cur.len());
+            let k = add.len().min(room);
+            if plausible_mem(a0, (cur.len() + k + 1) as u64) {
+                std::ptr::copy_nonoverlapping(add.as_ptr(), (a0 + cur.len() as u64) as *mut u8, k);
+                *((a0 + (cur.len() + k) as u64) as *mut u8) = 0;
+            }
+            0
+        }
         "__stdio_common_vsprintf" | "__stdio_common_vsprintf_s"
         | "__stdio_common_vsnprintf" => {
             // (options, buffer, size, format, locale, va_list). This MUST
@@ -193,10 +232,27 @@ pub unsafe fn call(cpu: *mut GowCpu, func: &str) -> bool {
             let s = cstr(a0); let sub = cstr(a1);
             match s.find(&sub) { Some(i) => a0 + i as u64, None => 0 }
         }
+        // strpbrk/strspn/strcspn were unimplemented (return 0): the level
+        // script path called strpbrk 5x immediately before the banterzone
+        // zoneObj-nil abort, i.e. a delimiter parse that always "found
+        // nothing" fed a nil into Lua.
+        "strpbrk" => {
+            let idx = strpbrk_index(&cbytes(a0), &cbytes(a1));
+            if std::env::var_os("GOW_INSTTRACE").is_some() {
+                crate::glog!("[gow.crt] strpbrk({:?}, {:?}) -> {:?}", cstr(a0), cstr(a1), idx);
+            }
+            match idx { Some(i) => a0 + i as u64, None => 0 }
+        }
+        "strspn" => strspn_len(&cbytes(a0), &cbytes(a1)) as u64,
+        "strcspn" => strcspn_len(&cbytes(a0), &cbytes(a1)) as u64,
+        "strcoll" => {
+            let a = cbytes(a0); let b = cbytes(a1);
+            match a.cmp(&b) { std::cmp::Ordering::Less => -1i64 as u64, std::cmp::Ordering::Equal => 0, std::cmp::Ordering::Greater => 1 }
+        }
         "strcat" => { let base = a0; let mut s = cstr(a0); s.push_str(&cstr(a1)); write_cstr_at(base, &s); base }
         "strncat" => { let base = a0; let mut s = cstr(a0); s.push_str(&cstr(a1).chars().take(a2 as usize).collect::<String>()); write_cstr_at(base, &s); base }
-        "_strdup" | "_wcsdup" => {
-            let s = cstr(a0);
+        "_strdup" => {
+            let s = cbytes(a0);
             let p = crate::win32::host_alloc(s.len() + 1);
             if !p.is_null() {
                 std::ptr::copy_nonoverlapping(s.as_ptr(), p, s.len());
@@ -204,9 +260,50 @@ pub unsafe fn call(cpu: *mut GowCpu, func: &str) -> bool {
             }
             p as u64
         }
+        "_wcsdup" => {
+            // Was sharing the narrow _strdup arm: duplicated only up to the
+            // first zero byte of the UTF-16 text (i.e. one character).
+            let s = wcstr(a0);
+            let units: Vec<u16> = s.encode_utf16().collect();
+            let p = crate::win32::host_alloc((units.len() + 1) * 2);
+            if !p.is_null() {
+                std::ptr::copy_nonoverlapping(units.as_ptr(), p as *mut u16, units.len());
+                *(p as *mut u16).add(units.len()) = 0;
+            }
+            p as u64
+        }
         "_strlwr" => { let s = cstr(a0).to_lowercase(); write_cstr_at(a0, &s); a0 }
         "_strupr" => { let s = cstr(a0).to_uppercase(); write_cstr_at(a0, &s); a0 }
-        "strtok" => 0, // stateful; rarely on the boot path
+        "_wcsupr" => {
+            let s = wcstr(a0).to_uppercase();
+            if plausible_mem(a0, 2) {
+                for (i, u) in s.encode_utf16().enumerate() {
+                    if plausible_mem(a0 + i as u64 * 2, 2) { *((a0 + i as u64 * 2) as *mut u16) = u; }
+                }
+            }
+            a0
+        }
+        "_wcsicmp" | "_wcsnicmp" => {
+            let n = if func == "_wcsnicmp" { a2 as usize } else { usize::MAX };
+            let a: String = wcstr(a0).chars().take(n).collect::<String>().to_lowercase();
+            let b: String = wcstr(a1).chars().take(n).collect::<String>().to_lowercase();
+            match a.cmp(&b) { std::cmp::Ordering::Less => -1i64 as u64, std::cmp::Ordering::Equal => 0, std::cmp::Ordering::Greater => 1 }
+        }
+        "wcsnlen" => wcstr(a0).chars().take(a1 as usize).count() as u64,
+        "wcsncpy" => {
+            // (dest, src, n): copy up to n wide chars, NUL-pad to n.
+            let units: Vec<u16> = wcstr(a1).encode_utf16().collect();
+            let n = a2 as usize;
+            if plausible_mem(a0, (n as u64).saturating_mul(2)) {
+                for i in 0..n {
+                    *((a0 + i as u64 * 2) as *mut u16) = if i < units.len() { units[i] } else { 0 };
+                }
+            }
+            a0
+        }
+        // strtok was a return-0 stub: every token parse saw "no tokens".
+        "strtok" => strtok_impl(a0, a1),
+        "wcstok" => wcstok_impl(a0, a1, a2),
         // --- conversion ---
         "atoi" | "_strtoi64" => cstr(a0).trim().parse::<i64>().unwrap_or(0) as u64,
         "atof" | "strtod" | "strtof" => {
@@ -497,6 +594,7 @@ pub unsafe fn call(cpu: *mut GowCpu, func: &str) -> bool {
         "isxdigit" => ((b'0' as u64..=b'9' as u64).contains(&a0) || (b'a' as u64..=b'f' as u64).contains(&a0) || (b'A' as u64..=b'F' as u64).contains(&a0)) as u64,
         "ispunct" => ((33..=47).contains(&a0) || (58..=64).contains(&a0) || (91..=96).contains(&a0) || (123..=126).contains(&a0)) as u64,
         "isprint" => ((32..=126).contains(&a0)) as u64,
+        "isgraph" => ((33..=126).contains(&a0)) as u64,
         "iscntrl" => (a0 < 32 || a0 == 127) as u64,
         // C signatures: wcstombs(char* dst, const wchar_t* src, size_t n)
         // and mbstowcs(wchar_t* dst, const char* src, size_t n) — dst is a0.
@@ -619,6 +717,102 @@ unsafe fn spawn_guest_thread(cpu: *mut GowCpu, start_va: u64, arg: u64, suspende
 /// return an empty string instead of faulting the host: after the engine's
 /// state degraded (build #155) the game called CRT string functions with
 /// pointers like 0x80 — `CStr::from_ptr(0x80)` was the SIGSEGV at 0x80.
+fn cbytes(ptr: u64) -> Vec<u8> {
+    if !plausible_mem(ptr, 1) { return Vec::new(); }
+    unsafe {
+        let mut v = Vec::new();
+        let mut p = ptr as *const u8;
+        loop {
+            if !plausible_mem(p as u64, 1) { break; }
+            let ch = *p;
+            if ch == 0 { break; }
+            v.push(ch);
+            p = p.add(1);
+            if v.len() > 65536 { break; }
+        }
+        v
+    }
+}
+
+fn strpbrk_index(s: &[u8], accept: &[u8]) -> Option<usize> {
+    s.iter().position(|b| accept.contains(b))
+}
+fn strspn_len(s: &[u8], accept: &[u8]) -> usize {
+    s.iter().take_while(|b| accept.contains(b)).count()
+}
+fn strcspn_len(s: &[u8], reject: &[u8]) -> usize {
+    s.iter().take_while(|b| !reject.contains(b)).count()
+}
+
+thread_local! {
+    static STRTOK_STATE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// strtok(str, delim): destructive tokeniser with per-thread saved state,
+/// exactly like MSVC. Returns 0 when no token remains.
+unsafe fn strtok_impl(str_ptr: u64, delim_ptr: u64) -> u64 {
+    let delim = cbytes(delim_ptr);
+    let mut p = if str_ptr != 0 { str_ptr } else { STRTOK_STATE.with(|s| s.get()) };
+    if p == 0 || !plausible_mem(p, 1) { return 0; }
+    // Skip leading delimiters.
+    loop {
+        if !plausible_mem(p, 1) { STRTOK_STATE.with(|s| s.set(0)); return 0; }
+        let ch = *(p as *const u8);
+        if ch == 0 { STRTOK_STATE.with(|s| s.set(p)); return 0; }
+        if !delim.contains(&ch) { break; }
+        p += 1;
+    }
+    let start = p;
+    loop {
+        if !plausible_mem(p, 1) { STRTOK_STATE.with(|s| s.set(0)); break; }
+        let ch = *(p as *const u8);
+        if ch == 0 { STRTOK_STATE.with(|s| s.set(p)); break; }
+        if delim.contains(&ch) {
+            *(p as *mut u8) = 0;
+            STRTOK_STATE.with(|s| s.set(p + 1));
+            break;
+        }
+        p += 1;
+    }
+    start
+}
+
+/// wcstok(str, delim, context): MSVC wide tokeniser; state lives in
+/// *context when given, else a per-thread cell.
+unsafe fn wcstok_impl(str_ptr: u64, delim_ptr: u64, ctx_ptr: u64) -> u64 {
+    thread_local! {
+        static WCTOK_STATE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    }
+    let delim: Vec<u16> = wcstr(delim_ptr).encode_utf16().collect();
+    let saved = if plausible_mem(ctx_ptr, 8) { *(ctx_ptr as *const u64) } else { WCTOK_STATE.with(|s| s.get()) };
+    let mut p = if str_ptr != 0 { str_ptr } else { saved };
+    let store = |v: u64| {
+        if plausible_mem(ctx_ptr, 8) { *(ctx_ptr as *mut u64) = v; }
+        WCTOK_STATE.with(|s| s.set(v));
+    };
+    if p == 0 || !plausible_mem(p, 2) { return 0; }
+    loop {
+        if !plausible_mem(p, 2) { store(0); return 0; }
+        let ch = *(p as *const u16);
+        if ch == 0 { store(p); return 0; }
+        if !delim.contains(&ch) { break; }
+        p += 2;
+    }
+    let start = p;
+    loop {
+        if !plausible_mem(p, 2) { store(0); break; }
+        let ch = *(p as *const u16);
+        if ch == 0 { store(p); break; }
+        if delim.contains(&ch) {
+            *(p as *mut u16) = 0;
+            store(p + 2);
+            break;
+        }
+        p += 2;
+    }
+    start
+}
+
 fn cstr(ptr: u64) -> String {
     if !plausible_mem(ptr, 1) { return String::new(); }
     unsafe {
@@ -950,6 +1144,20 @@ mod printf_tests {
         }
         assert_eq!(super::bsearch_index(table.len(), |m| (8 > table[m]) as i64 - (8 < table[m]) as i64), None);
         assert_eq!(super::bsearch_index(0, |_| 0), None);
+    }
+
+    #[test]
+    fn strpbrk_strspn_strcspn() {
+        // Unimplemented stubs returned 0/NULL for every parse; the level
+        // script path called strpbrk 5x right before zoneObj came up nil.
+        assert_eq!(super::strpbrk_index(b"entityZone02", b"0123456789"), Some(10));
+        assert_eq!(super::strpbrk_index(b"a/b\\c", b"/\\"), Some(1));
+        assert_eq!(super::strpbrk_index(b"abc", b"xyz"), None);
+        assert_eq!(super::strpbrk_index(b"", b"x"), None);
+        assert_eq!(super::strspn_len(b"  \tabc", b" \t"), 3);
+        assert_eq!(super::strspn_len(b"abc", b"xyz"), 0);
+        assert_eq!(super::strcspn_len(b"zone;rest", b";,"), 4);
+        assert_eq!(super::strcspn_len(b"zone", b";"), 4);
     }
 
     #[test]
