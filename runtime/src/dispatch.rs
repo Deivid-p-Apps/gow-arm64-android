@@ -3429,6 +3429,16 @@ fn start_sampler(cpu: *mut GowCpu) {
                         parts.push_str(&format!(" {:x}", cc.rip.wrapping_sub(cc.image_base)));
                     }
                     crate::glog!("[gow.cpus] n={} rips:{parts}", g.len());
+                    // Trace rings of CPUs parked in fiber switch / job
+                    // wait: names the job func each executor suspended in.
+                    for &a in g.iter() {
+                        let cc = unsafe { &*(a as *const GowCpu) };
+                        let rip = cc.rip.wrapping_sub(cc.image_base);
+                        if rip == 0xcfc2fc || rip == 0xcfc3c5 {
+                            crate::glog!("[gow.cputrace] rip=0x{rip:x} rcx=0x{:x} rdx=0x{:x} rdi=0x{:x} trace={}",
+                                cc.gpr.rcx, cc.gpr.rdx, cc.gpr.rdi, format_trace(cc));
+                        }
+                    }
                 }
             }
         });
