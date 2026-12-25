@@ -232,10 +232,9 @@ pub unsafe fn call(cpu: *mut GowCpu, func: &str) -> bool {
             let s = cstr(a0); let sub = cstr(a1);
             match s.find(&sub) { Some(i) => a0 + i as u64, None => 0 }
         }
-        // strpbrk/strspn/strcspn were unimplemented (return 0): the level
-        // script path called strpbrk 5x immediately before the banterzone
-        // zoneObj-nil abort, i.e. a delimiter parse that always "found
-        // nothing" fed a nil into Lua.
+        // strpbrk/strspn/strcspn were unimplemented (return 0). Callers are
+        // luaO_str2num ("nN"/"xX" probes) and luaL pattern detection, so
+        // the stub mostly fell through to strtod; hex strings misparsed.
         "strpbrk" => {
             let idx = strpbrk_index(&cbytes(a0), &cbytes(a1));
             if std::env::var_os("GOW_INSTTRACE").is_some() {
@@ -1148,8 +1147,7 @@ mod printf_tests {
 
     #[test]
     fn strpbrk_strspn_strcspn() {
-        // Unimplemented stubs returned 0/NULL for every parse; the level
-        // script path called strpbrk 5x right before zoneObj came up nil.
+        // Unimplemented stubs returned 0/NULL for every parse.
         assert_eq!(super::strpbrk_index(b"entityZone02", b"0123456789"), Some(10));
         assert_eq!(super::strpbrk_index(b"a/b\\c", b"/\\"), Some(1));
         assert_eq!(super::strpbrk_index(b"abc", b"xyz"), None);

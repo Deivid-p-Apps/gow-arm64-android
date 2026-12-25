@@ -1771,7 +1771,7 @@ pub unsafe extern "C" fn gow_trace_enter(cpu: *mut GowCpu, rva: u32) {
     // every lookup of the entityZone02 hash, with caller + call ring.
     if (rva == 0x60ecb0 || rva == 0x60dd80 || rva == 0x423100 || rva == 0x60eda0
         || rva == 0x60d4b0 || rva == 0x672890 || rva == 0x423190 || rva == 0x673d00 || rva == 0x4e90a0
-        || rva == 0x468880 || rva == 0x4f1e90 || rva == 0x4ef500 || rva == 0x4b45b0 || rva == 0x787dc0 || rva == 0x156370 || rva == 0x156484 || rva == 0x786ae0 || rva == 0x60b9c0 || rva == 0x783820 || rva == 0x786a80 || rva == 0x7a6010 || rva == 0x9480b0 || rva == 0x547a60)
+        || rva == 0x468880 || rva == 0x4f1e90 || rva == 0x4ef500 || rva == 0x4b45b0 || rva == 0x787dc0 || rva == 0x156370 || rva == 0x156484 || rva == 0x786ae0 || rva == 0x60b9c0 || rva == 0x783820 || rva == 0x786a80 || rva == 0x7a6010 || rva == 0x9480b0 || rva == 0x547a60 || rva == 0x1957f0 || rva == 0x546370)
         && std::env::var_os("GOW_INSTTRACE").is_some()
     {
         let rd = |a: u64| -> u64 { if plausible_mem(a, 8) { *(a as *const u64) } else { 0 } };
@@ -1789,19 +1789,32 @@ pub unsafe extern "C" fn gow_trace_enter(cpu: *mut GowCpu, rva: u32) {
             s
         };
         const EZ: u64 = 0xea764e493c4c5990;
-        if rva == 0x9480b0 || rva == 0x547a60 {
-            // SetEntityZoneHandler (f_9480b0) / GO push (f_547a60): zoneObj
-            // origin hunt. Log args, string candidates, handle fields.
-            static ZCNT: OnceLock<Mutex<std::collections::HashMap<u32, u64>>> = OnceLock::new();
-            let zcnt = ZCNT.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
-            let zn = { let mut m = zcnt.lock().unwrap(); let e = m.entry(rva).or_insert(0); *e += 1; *e };
-            if zn <= 200 || zn % 500 == 0 {
-                crate::glog!("[gow.inst] zone f_{rva:x} #{zn} rcx=0x{:x} rdx=0x{:x} r8=0x{:x} r9=0x{:x} s_rcx={:?} s_rdx={:?} s_r8={:?} rcxq=[0x{:x} 0x{:x} 0x{:x} 0x{:x}] handle278=[0x{:x} 0x{:x} 0x{:x} 0x{:x}] stack=[0x{:x} 0x{:x} 0x{:x} 0x{:x}] ra=0x{ra:x} trace={}",
-                    c.gpr.rcx, c.gpr.rdx, c.gpr.r8, c.gpr.r9,
-                    cstr(c.gpr.rcx), cstr(c.gpr.rdx), cstr(c.gpr.r8),
-                    rd(c.gpr.rcx), rd(c.gpr.rcx+8), rd(c.gpr.rcx+0x10), rd(c.gpr.rcx+0x18),
-                    rd(c.gpr.rdx+0x278), rd(c.gpr.rdx+0x280), rd(c.gpr.rdx+0x288), rd(c.gpr.rdx+0x290),
-                    rd(c.gpr.rsp+0x20), rd(c.gpr.rsp+0x28), rd(c.gpr.rsp+0x30), rd(c.gpr.rsp+0x38),
+        if rva == 0x9480b0 || rva == 0x547a60 || rva == 0x1957f0 || rva == 0x546370 {
+            // zoneObj origin: f_547a60(L,handle) pushes nil for even/0
+            // handle; f_60b9c0(L,GO) passes 0 when bit0 of GO+0x278 clear;
+            // Parent getter f_1957f0 returns 0 values when [GO+0x28]==0;
+            // __index core f_546370 miss pushes nil. Log Lua arg TValues:
+            // ci=[L+0x20], base=[ci], argN at base+0x10+(N-1)*0x10.
+            let l = c.gpr.rcx;
+            let base = rd(rd(l + 0x20));
+            let arg = |n: u64| (rd(base + n * 0x10), rd(base + n * 0x10 + 8));
+            let (a1v, a1t) = arg(1);
+            let (a2v, a2t) = arg(2);
+            if rva == 0x546370 {
+                let key = cstr(c.gpr.r9);
+                if matches!(key.as_str(), "Parent" | "SubObject" | "SetEntityZoneHandler" | "GetZones" | "FindGameObject") {
+                    crate::glog!("[gow.inst] index546370 type=0x{:x} key={key:?} box=0x{:x} arg1=[0x{a1v:x} tt=0x{a1t:x}] ra=0x{ra:x} trace={}",
+                        c.gpr.rcx, rd(c.gpr.rsp + 0x20), format_trace(c));
+                }
+            } else if rva == 0x547a60 {
+                static BCNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                let bn = BCNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                if c.gpr.rdx & 1 == 0 || bn <= 50 {
+                    crate::glog!("[gow.inst] box547a60 #{bn} L=0x{l:x} handle=0x{:x} nil={} top=0x{:x} ra=0x{ra:x} trace={}",
+                        c.gpr.rdx, c.gpr.rdx & 1 == 0, rd(l + 0x10), format_trace(c));
+                }
+            } else {
+                crate::glog!("[gow.inst] zone f_{rva:x} L=0x{l:x} arg1=[0x{a1v:x} tt=0x{a1t:x}] arg2=[0x{a2v:x} tt=0x{a2t:x}] ra=0x{ra:x} trace={}",
                     format_trace(c));
             }
         } else if rva == 0x786a80 || rva == 0x783820 || rva == 0x7a6010 {
@@ -1812,7 +1825,15 @@ pub unsafe extern "C" fn gow_trace_enter(cpu: *mut GowCpu, rva: u32) {
                 rd(c.gpr.rcx), rd(c.gpr.rcx+8), rd(c.gpr.rcx+0x10), rd(c.gpr.rcx+0x18),
                 rd(c.gpr.rcx+0x20), rd(c.gpr.rcx+0x28), rd(c.gpr.rcx+0x30), rd(c.gpr.rcx+0x38),
                 cstr(c.gpr.rdx), cstr(c.gpr.r8), format_trace(c));
-        } else if rva == 0x156484 || rva == 0x786ae0 || rva == 0x60b9c0 {
+        } else if rva == 0x60b9c0 {
+            // PushGO(L,GO): nil iff GO==0 or bit0 of GO+0x278 clear.
+            let go = c.gpr.rdx;
+            crate::glog!("[gow.inst] pushGO60b9c0 L=0x{:x} GO=0x{go:x} name={:?} dword278=0x{:x} word280=0x{:x} dword284=0x{:x} parent=0x{:x} nil={} ra=0x{ra:x} trace={}",
+                c.gpr.rcx, cstr(rd(go + 0x38)), rd4(go + 0x278),
+                if plausible_mem(go + 0x280, 2) { *((go + 0x280) as *const u16) } else { 0 },
+                rd4(go + 0x284), rd(go + 0x28),
+                go == 0 || rd4(go + 0x278) & 1 == 0, format_trace(c));
+        } else if rva == 0x156484 || rva == 0x786ae0 {
             crate::glog!("[gow.inst] f_{rva:x} rcx=0x{:x} rdx=0x{:x} r8=0x{:x} r9=0x{:x} gen630={} ra=0x{ra:x} trace={}",
                 c.gpr.rcx, c.gpr.rdx, c.gpr.r8, c.gpr.r9, rd4(0x14506c630), format_trace(c));
         } else if rva == 0x156370 {
