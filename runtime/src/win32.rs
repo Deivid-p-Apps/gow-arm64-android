@@ -1232,7 +1232,11 @@ impl ImportResolver {
                 c.gpr.rax = h;
                 true
             }
-            ("kernel32.dll", "ConvertFiberToThread") => { c.gpr.rax = 1; true }
+            ("kernel32.dll", "ConvertFiberToThread") => {
+                crate::fibers::convert_to_thread();
+                c.gpr.rax = 1;
+                true
+            }
             ("kernel32.dll", "GetCurrentFiber") => {
                 c.gpr.rax = crate::fibers::current_handle();
                 true

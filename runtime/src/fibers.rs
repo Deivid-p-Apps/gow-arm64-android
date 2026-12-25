@@ -34,7 +34,16 @@ const FIBER_STRIDE: u64 = 0x100;
 /// is true may run. `return_to` remembers who switched us in, so a fiber whose
 /// start routine returns hands control back instead of hanging its thread.
 struct Ctl {
-    turn: Mutex<bool>,
+    /// Baton state: `parked` = host thread blocked in wait_turn (or not
+    /// yet started, for created fibers); `wake` = a grant waiting to be
+    /// consumed by that park. A grant to a *running* fiber is dropped:
+    /// SwitchToFiber is a rendezvous, not a semaphore. The old bool
+    /// baton left a stale `turn=true` on a running fiber, which its
+    /// next switch consumed as a premature return -- two fibers then
+    /// ran concurrently, batons multiplied/lost, and eventually a job
+    /// fiber stayed suspended while main spun in the job wait-help
+    /// with outstanding=1 and empty queues (run 230).
+    turn: Mutex<Turn>,
     cv: Condvar,
     return_to: AtomicU64,
     /// The fiber's GowCpu (0 until its host thread starts). SwitchToFiber
@@ -48,25 +57,51 @@ struct Ctl {
     is_convert: std::sync::atomic::AtomicBool,
 }
 
+#[derive(Clone, Copy)]
+struct Turn {
+    parked: bool,
+    wake: bool,
+}
+
 impl Ctl {
+    /// Created fiber: parked until first switched to, even if the grant
+    /// lands before its host thread reaches wait_turn.
     fn new() -> Self {
-        Self { turn: Mutex::new(false), cv: Condvar::new(), return_to: AtomicU64::new(0), cpu: AtomicU64::new(0), is_convert: std::sync::atomic::AtomicBool::new(false) }
+        Self { turn: Mutex::new(Turn { parked: true, wake: false }), cv: Condvar::new(), return_to: AtomicU64::new(0), cpu: AtomicU64::new(0), is_convert: std::sync::atomic::AtomicBool::new(false) }
     }
 
-    /// Block until this fiber is granted the baton, then consume it.
+    /// Converted thread fiber: the thread is running, not parked.
+    fn new_running() -> Self {
+        let c = Self::new();
+        c.turn.lock().unwrap().parked = false;
+        c
+    }
+
+    /// Park until granted the baton, then consume the grant.
     fn wait_turn(&self) {
         let mut t = self.turn.lock().unwrap_or_else(|e| e.into_inner());
-        while !*t {
+        if t.wake {
+            t.wake = false;
+            t.parked = false;
+            return;
+        }
+        t.parked = true;
+        while !t.wake {
             t = self.cv.wait(t).unwrap_or_else(|e| e.into_inner());
         }
-        *t = false;
+        t.wake = false;
+        t.parked = false;
     }
 
-    /// Hand the baton to this fiber and wake it.
+    /// Resume this fiber if it is parked. Granting a running fiber is
+    /// dropped (the switcher still parks): no stale baton may survive
+    /// to short-circuit the target's next switch.
     fn grant(&self) {
         let mut t = self.turn.lock().unwrap_or_else(|e| e.into_inner());
-        *t = true;
-        self.cv.notify_all();
+        if t.parked && !t.wake {
+            t.wake = true;
+            self.cv.notify_all();
+        }
     }
 }
 
@@ -97,7 +132,7 @@ fn current_or_convert() -> (u64, Arc<Ctl>) {
             return v;
         }
         let handle = next_handle();
-        let ctl = Arc::new(Ctl::new());
+        let ctl = Arc::new(Ctl::new_running());
         registry().lock().unwrap().insert(handle, ctl.clone());
         *c.borrow_mut() = Some((handle, ctl.clone()));
         (handle, ctl)
@@ -191,4 +226,54 @@ pub unsafe fn switch(cpu: *mut GowCpu, target: u64) {
     // Hand off: let the target run, then block until someone grants us again.
     tc.grant();
     my_ctl.wait_turn();
+}
+
+/// ConvertFiberToThread: the calling thread leaves fiber mode; a later
+/// ConvertThreadToFiber must mint a fresh handle instead of reviving
+/// the old cell (whose baton state belongs to the previous life).
+pub fn convert_to_thread() {
+    CURRENT.with(|c| *c.borrow_mut() = None);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn grant_to_running_fiber_is_dropped_not_stale() {
+        // The run-230 deadlock: A switches to B while B is already
+        // running; B's next switch must park B, not consume A's stale
+        // grant and keep running concurrently.
+        let b = Arc::new(Ctl::new_running());
+        b.grant();
+        let b2 = b.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            b2.wait_turn();
+            tx.send(()).unwrap();
+        });
+        assert!(rx.recv_timeout(Duration::from_millis(200)).is_err(),
+            "wait_turn consumed a stale grant");
+        b.grant();
+        assert!(rx.recv_timeout(Duration::from_secs(2)).is_ok());
+    }
+
+    #[test]
+    fn grant_before_thread_parks_is_consumed_once() {
+        let f = Ctl::new();
+        f.grant();
+        f.grant(); // double grant: still one wake
+        f.wait_turn();
+        let f = Arc::new(f);
+        let f2 = f.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            f2.wait_turn();
+            tx.send(()).unwrap();
+        });
+        assert!(rx.recv_timeout(Duration::from_millis(200)).is_err());
+        f.grant();
+        assert!(rx.recv_timeout(Duration::from_secs(2)).is_ok());
+    }
 }
