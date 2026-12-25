@@ -159,7 +159,14 @@ impl SyncObjects {
                 st.2 += 1;
                 return;
             }
-            st = cv.wait(st).unwrap();
+            // Log long blocks with owner identity: distinguishes parked
+            // holder vs recursion leak (run 239 allocator CS).
+            let (st2, timeout) = cv.wait_timeout(st, std::time::Duration::from_secs(5)).unwrap();
+            st = st2;
+            if timeout.timed_out() {
+                crate::glog!("[gow.lockwait] addr=0x{addr:x} exclusive={exclusive} me={me} owner={} recursion={} shared={}",
+                    st.0, st.1, st.2);
+            }
         }
     }
     pub fn lock_release(&self, addr: u64, exclusive: bool) {
@@ -177,6 +184,8 @@ impl SyncObjects {
             } else if st.0 != 0 {
                 // Release by non-owner: Windows would corrupt; just clear
                 // so a mismatched pair cannot wedge the boot forever.
+                crate::glog!("[gow.lockrelease] non-owner addr=0x{addr:x} me={me} owner={} recursion={}",
+                    st.0, st.1);
                 st.0 = 0;
                 st.1 = 0;
             }
