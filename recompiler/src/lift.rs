@@ -985,6 +985,12 @@ fn emit(c: &mut String, insn: &Instruction, image_base: u64, iat: &std::collecti
     match m {
         Add | Sub | And | Or | Xor | Cmp | Test => {
             let dst = insn.op0_kind();
+            if insn.has_lock_prefix() && dst == OpKind::Memory && m != Cmp && m != Test {
+                let b_expr = operand_read(insn, 1, image_base).unwrap_or_else(|| "0".into());
+                let op = match m { Add => 0, Sub => 1, And => 2, Or => 3, _ => 4 };
+                writeln!(c, "  {{ uint64_t _b = {b_expr}; gow_lock_rmw(cpu, {}, _b, {}, {op}); }}", mem_expr(insn, image_base), mem_size(insn))?;
+                return Ok(false);
+            }
             let a_expr = if dst == OpKind::Memory {
                 format!("gow_load(cpu, {}, {})", mem_expr(insn, image_base), mem_size(insn))
             } else {
@@ -1012,6 +1018,10 @@ fn emit(c: &mut String, insn: &Instruction, image_base: u64, iat: &std::collecti
         }
         Inc | Dec => {
             let dst = insn.op0_kind();
+            if insn.has_lock_prefix() && dst == OpKind::Memory {
+                writeln!(c, "  gow_lock_rmw(cpu, {}, 1, {}, {});", mem_expr(insn, image_base), mem_size(insn), if m == Inc {5} else {6})?;
+                return Ok(false);
+            }
             let a_expr = if dst == OpKind::Memory {
                 format!("gow_load(cpu, {}, {})", mem_expr(insn, image_base), mem_size(insn))
             } else {
@@ -1096,6 +1106,14 @@ fn emit(c: &mut String, insn: &Instruction, image_base: u64, iat: &std::collecti
             return Ok(false);
         }
         Bt | Bts | Btr | Btc => {
+            // lock bts/btr/btc on memory must be one atomic RMW: as
+            // load/store a contended spinlock acquire leaks the lock.
+            if m != Bt && insn.has_lock_prefix() && insn.op0_kind() == OpKind::Memory {
+                let idx = operand_read(insn, 1, image_base).unwrap_or_else(|| "0".into());
+                let op = match m { Bts => 1, Btr => 2, _ => 3 };
+                writeln!(c, "  gow_bt_mem(cpu, {}, ({idx}) & 0x3f, {}, {op});", mem_expr(insn, image_base), mem_size(insn))?;
+                return Ok(false);
+            }
             let w = dest_bits(insn);
             let a = dest_read(insn, image_base);
             let idx = operand_read(insn, 1, image_base).unwrap_or_else(|| "0".into());
@@ -1810,7 +1828,7 @@ mod tests {
             let mut un = 0u64;
             emit(&mut c, &insn, 0x140000000, &Default::default(), &BTreeSet::new(),
                  0x1000, 0x2000, &BTreeSet::new(), &mut unimpl, &mut un).unwrap();
-            assert!(c.contains("gow_store"), "{bytes:02x?} -> {c}");
+            assert!(c.contains("gow_store") || c.contains("gow_bt_mem") || c.contains("gow_lock_rmw"), "{bytes:02x?} -> {c}");
             assert!(!c.contains("bad reg write"), "{bytes:02x?} -> {c}");
         }
     }

@@ -921,6 +921,72 @@ pub unsafe extern "C" fn gow_xadd(cpu: *mut GowCpu, addr: u64, val: u64, size: u
     }
 }
 
+/// Atomic lock-prefixed RMW (add/sub/and/or/xor/inc/dec) and bit ops.
+/// Lifted as separate load/store, `lock bts` spinlock acquire could leak
+/// the lock under contention: B loads 1, A releases (store 0), B stores
+/// 1 with CF=1 and spins forever on a lock nobody owns (run 235 job
+/// outstanding). fetch_* SeqCst + flags from the old value.
+#[no_mangle]
+pub unsafe extern "C" fn gow_lock_rmw(cpu: *mut GowCpu, addr: u64, val: u64, size: u32, op: u32) -> u64 {
+    use std::sync::atomic::Ordering::SeqCst;
+    if !plausible_mem(addr, size as u64) {
+        let o = gow_load(cpu, addr, size);
+        let r = match op { 0 => o.wrapping_add(val), 1 => o.wrapping_sub(val), 2 => o & val, 3 => o | val, 4 => o ^ val, 5 => o.wrapping_add(1), _ => o.wrapping_sub(1) };
+        gow_store(cpu, addr, r, size);
+        return o;
+    }
+    macro_rules! rmw {
+        ($t:ty) => {{
+            let a = &*(addr as *const $t);
+            (match op {
+                0 => a.fetch_add(val as _, SeqCst),
+                1 => a.fetch_sub(val as _, SeqCst),
+                2 => a.fetch_and(val as _, SeqCst),
+                3 => a.fetch_or(val as _, SeqCst),
+                4 => a.fetch_xor(val as _, SeqCst),
+                5 => a.fetch_add(1, SeqCst),
+                _ => a.fetch_sub(1, SeqCst),
+            }) as u64
+        }};
+    }
+    let old = match size {
+        1 => rmw!(std::sync::atomic::AtomicU8),
+        2 => rmw!(std::sync::atomic::AtomicU16),
+        4 => rmw!(std::sync::atomic::AtomicU32),
+        _ => rmw!(std::sync::atomic::AtomicU64),
+    };
+    let bits = size * 8;
+    match op {
+        0 => { gow_add64(cpu, old, val, bits); }
+        1 => { gow_sub64(cpu, old, val, bits); }
+        2 => { gow_logic64(cpu, old & val, bits); }
+        3 => { gow_logic64(cpu, old | val, bits); }
+        4 => { gow_logic64(cpu, old ^ val, bits); }
+        5 => { gow_incdec64(cpu, old, bits, 0); }
+        _ => { gow_incdec64(cpu, old, bits, 1); }
+    }
+    old
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn gow_bt_mem(cpu: *mut GowCpu, addr: u64, i: u64, size: u32, op: u32) -> u64 {
+    use std::sync::atomic::Ordering::SeqCst;
+    let bit = 1u64 << (i % 64);
+    if !plausible_mem(addr, size as u64) {
+        let o = gow_load(cpu, addr, size);
+        return gow_bt(cpu, o, i, size * 8, op);
+    }
+    let old = match size {
+        1 => { let a = &*(addr as *const std::sync::atomic::AtomicU8); (match op { 1 => a.fetch_or(bit as u8, SeqCst), 2 => a.fetch_and(!(bit as u8), SeqCst), 3 => a.fetch_xor(bit as u8, SeqCst), _ => a.load(SeqCst) }) as u64 }
+        2 => { let a = &*(addr as *const std::sync::atomic::AtomicU16); (match op { 1 => a.fetch_or(bit as u16, SeqCst), 2 => a.fetch_and(!(bit as u16), SeqCst), 3 => a.fetch_xor(bit as u16, SeqCst), _ => a.load(SeqCst) }) as u64 }
+        4 => { let a = &*(addr as *const std::sync::atomic::AtomicU32); (match op { 1 => a.fetch_or(bit as u32, SeqCst), 2 => a.fetch_and(!(bit as u32), SeqCst), 3 => a.fetch_xor(bit as u32, SeqCst), _ => a.load(SeqCst) }) as u64 }
+        _ => { let a = &*(addr as *const std::sync::atomic::AtomicU64); match op { 1 => a.fetch_or(bit, SeqCst), 2 => a.fetch_and(!bit, SeqCst), 3 => a.fetch_xor(bit, SeqCst), _ => a.load(SeqCst) } }
+    };
+    let c = &mut *cpu;
+    c.flags = (c.flags & !CF) | (if old & bit != 0 { CF } else { 0 });
+    old
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn gow_load128(cpu: *mut GowCpu, addr: u64, out: *mut u8) {
     // Same policy as gow_load: a wild address is logged and answered with
