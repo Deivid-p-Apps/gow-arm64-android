@@ -195,6 +195,19 @@ pub fn draw_triangle_strip_vertices(verts: Vec<[f32; 5]>) -> bool {
     true
 }
 
+/// Replace the frame's vertex stream outright (batched geometry flush at
+/// Present; per-draw accumulation would clone+record thousands of times).
+pub fn set_frame_vertices(verts: Vec<[f32; 5]>) -> bool {
+    let mut guard = backend().lock().unwrap();
+    let Some(b) = guard.as_mut() else { return false; };
+    if let Some(t) = b.target.as_mut() {
+        t.set_vertices(&b.device, &verts);
+        t.record(&b.device, b.frame.clear);
+    }
+    b.frame.vertices = Some(verts);
+    true
+}
+
 /// Render the built-in test frame on the GPU and present it (X11 or swapchain).
 /// Returns true if a frame was presented. A real context will replace the
 /// triangle with the D3D11 pipeline's output.

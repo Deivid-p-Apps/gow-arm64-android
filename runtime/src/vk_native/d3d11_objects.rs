@@ -600,7 +600,7 @@ struct CtxState {
     ib: u64, ib_format: u32, ib_offset: u32,
     topology: u32, layout: u64, vs: u64, ps: u64,
     rtvs: Vec<u64>, viewport: [f32; 6],
-    ps_srvs: Vec<u64>, ps_cbs: Vec<u64>, vs_cb0: u64, cs_uavs: Vec<u64>,
+    ps_srvs: Vec<u64>, ps_cbs: Vec<u64>, vs_cbs: Vec<u64>, cs_uavs: Vec<u64>,
 }
 fn ctx_state() -> &'static Mutex<CtxState> {
     static M: OnceLock<Mutex<CtxState>> = OnceLock::new();
@@ -663,6 +663,110 @@ pub fn read_indices(data: &[u8], format: u32, offset: u32, start: u32, count: us
         });
     }
     out
+}
+
+/// Raw float3 positions for one draw (no clip filter: object space).
+pub fn extract_positions3(data: &[u8], stride: u32, offset: u32,
+    indices: &[u32], start: u32, base: i32, count: usize) -> Vec<[f32; 3]> {
+    let mut verts = Vec::new();
+    if stride < 12 { return verts; }
+    for i in 0..count.min(65536) {
+        let vi = if indices.is_empty() {
+            start as i64 + i as i64
+        } else {
+            match indices.get(i) { Some(&ix) => ix as i64 + base as i64, None => break }
+        };
+        if vi < 0 { continue; }
+        let b = offset as usize + vi as usize * stride as usize;
+        if b + 12 > data.len() { break; }
+        let f = |o: usize| f32::from_le_bytes(data[b+o..b+o+4].try_into().unwrap());
+        let p = [f(0), f(4), f(8)];
+        if p.iter().all(|v| v.is_finite() && v.abs() < 1.0e6) { verts.push(p); }
+    }
+    verts
+}
+
+/// Read a 4x4 matrix of f32 at `off` in `data`; `col_major` transposes.
+pub fn read_matrix(data: &[u8], off: usize, col_major: bool) -> Option<[[f32; 4]; 4]> {
+    if off + 64 > data.len() { return None; }
+    let mut m = [[0f32; 4]; 4];
+    for i in 0..16 {
+        let b = off + i * 4;
+        let v = f32::from_le_bytes(data[b..b+4].try_into().unwrap());
+        if !v.is_finite() || v.abs() > 1.0e7 { return None; }
+        if col_major { m[i % 4][i / 4] = v; } else { m[i / 4][i % 4] = v; }
+    }
+    Some(m)
+}
+
+/// Project object-space points by `m` (row-vector convention p*M, the D3D
+/// HLSL default for mul(p, M)); returns (ndc xyz, fraction inside clip).
+pub fn project_points(m: &[[f32; 4]; 4], pts: &[[f32; 3]]) -> (Vec<[f32; 3]>, f32) {
+    let mut out = Vec::with_capacity(pts.len());
+    let mut inside = 0usize;
+    for p in pts {
+        let v = [p[0], p[1], p[2], 1.0];
+        let mut c = [0f32; 4];
+        for j in 0..4 { c[j] = (0..4).map(|i| v[i] * m[i][j]).sum(); }
+        if c[3] > 1.0e-6 {
+            let n = [c[0] / c[3], c[1] / c[3], c[2] / c[3]];
+            if n[0].abs() <= 1.2 && n[1].abs() <= 1.2 && (-0.2..=1.2).contains(&n[2]) {
+                inside += 1;
+            }
+            out.push(n);
+        } else {
+            out.push([f32::NAN; 3]);
+        }
+    }
+    let frac = if pts.is_empty() { 0.0 } else { inside as f32 / pts.len() as f32 };
+    (out, frac)
+}
+
+/// Search constant-buffer bytes for the 4x4 that best projects `pts` into
+/// clip space. Returns (offset, col_major, fraction inside). The guest's
+/// real VS does this transform in DXBC we do not execute yet; finding the
+/// same matrix in its CBs lets the native backend show the guest's own
+/// geometry (flat-shaded diagnostic) instead of a black composite.
+pub fn find_mvp(data: &[u8], pts: &[[f32; 3]]) -> Option<(usize, bool, f32)> {
+    if pts.len() < 3 || data.len() < 64 { return None; }
+    let sample = &pts[..pts.len().min(96)];
+    let mut best: Option<(usize, bool, f32)> = None;
+    let mut off = 0usize;
+    while off + 64 <= data.len() {
+        for col_major in [false, true] {
+            if let Some(m) = read_matrix(data, off, col_major) {
+                // Identity/zero-ish matrices project object space raw; a
+                // real MVP has a perspective row (m[2][3] or m[3][3] != 1
+                // pattern) -- require some off-diagonal energy.
+                let off_diag: f32 = (0..4).map(|i| (0..4)
+                    .filter(|&j| j != i).map(|j| m[i][j].abs()).sum::<f32>()).sum();
+                if off_diag < 1.0e-4 { continue; }
+                let (_, frac) = project_points(&m, sample);
+                // A 16B-shifted window can also project; CB matrices are
+                // 64B-aligned in practice, so prefer aligned offsets on ties.
+                let score = frac + if off % 64 == 0 { 0.01 } else { 0.0 };
+                if best.map(|(_, _, f)| score > f).unwrap_or(true) {
+                    best = Some((off, col_major, score));
+                }
+            }
+        }
+        off += 16;
+    }
+    best.filter(|(_, _, f)| *f >= 0.5)
+}
+
+/// Transformed guest triangles accumulated for the current frame
+/// (ndc x, ndc y, ndc z, r, g, b), flushed once at Present.
+fn frame_verts() -> &'static Mutex<Vec<[f32; 6]>> {
+    static M: OnceLock<Mutex<Vec<[f32; 6]>>> = OnceLock::new();
+    M.get_or_init(|| Mutex::new(Vec::new()))
+}
+/// Cached MVP location per (vs, cb object): (cb slot kind, offset, col_major).
+/// kind 0 = vs_cbs index, 1 = ps_cbs index. Content is re-read every draw.
+fn mvp_cache() -> &'static Mutex<std::collections::HashMap<(u64, u64), (usize, usize, bool)>> {
+    static M: OnceLock<Mutex<std::collections::HashMap<(u64, u64), (usize, usize, bool)>>> =
+        OnceLock::new();
+    M.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
 }
 
 fn make_resource_vtable() -> u64 {
@@ -882,6 +986,28 @@ fn make_swapchain() -> u64 {
             c.gpr.rax = S_OK; // no native backend selected: keep the loop alive
             return;
         }
+        // Flush accumulated guest geometry: painter-sort far-to-near (the
+        // built-in pipeline has no depth buffer), cap at pipeline capacity.
+        {
+            let mut fv = std::mem::take(&mut *frame_verts().lock().unwrap());
+            if !fv.is_empty() {
+                let mut tris: Vec<&[[f32; 6]]> = fv.chunks_exact(3).collect();
+                tris.sort_by(|a, b| {
+                    let za = (a[0][2] + a[1][2] + a[2][2]) / 3.0;
+                    let zb = (b[0][2] + b[1][2] + b[2][2]) / 3.0;
+                    zb.partial_cmp(&za).unwrap_or(std::cmp::Ordering::Equal)
+                });
+                let verts: Vec<[f32; 5]> = tris.iter()
+                    .flat_map(|t| t.iter().map(|v| [v[0], v[1], v[3], v[4], v[5]]))
+                    .take(65535).collect();
+                if n % 60 == 0 {
+                    crate::glog!("[gow.vk.native.d3d11] flush {} guest verts ({} tris accumulated)",
+                        verts.len(), fv.len() / 3);
+                }
+                crate::vk_native::bridge::set_frame_vertices(verts);
+                fv.clear();
+            }
+        }
         if crate::vk_native::bridge::present() {
             state().lock().unwrap().first_present.store(1, Ordering::Relaxed);
             c.gpr.rax = S_OK;
@@ -1066,36 +1192,114 @@ fn make_draw_handler(slot: usize) -> u64 {
                     ti.get(&res), st.ps_cbs);
             }
         }
-        // Only draws into the backbuffer RTV can reach the window.
-        let bb = state().lock().unwrap().backbuffer_obj;
-        let to_bb = st.rtvs.iter().any(|&r| clear_targets_backbuffer(r, bb, &view_resource().lock().unwrap()));
-        if !to_bb { c.gpr.rax = S_OK; return; }
-        let (count, start, base) = match slot {
-            12 | 20 => (arg(c,1) as usize, arg(c,3) as u32, arg(c,4) as i32),
-            _ => (arg(c,1) as usize, arg(c,2) as u32, 0),
-        };
-        // DrawIndexedInstanced: a2=instanceCount a3=startIndex a4=baseVertex
+        // Geometry draws (indexed/instanced) render into offscreen RTs/UAVs
+        // whose composite never binds an SRV we can read, and we do not
+        // execute the guest DXBC yet. Diagnostic path: transform the
+        // guest's own positions by the MVP found in its constant buffers
+        // and accumulate flat-shaded triangles for Present. Fullscreen
+        // draws (slot 13, count 3) keep the old backbuffer-only path.
         let (count, start, base) = if slot == 20 {
             (arg(c,1) as usize, arg(c,3) as u32, arg(c,4) as i32)
         } else if slot == 12 {
             (arg(c,1) as usize, arg(c,2) as u32, arg(c,3) as i32)
-        } else { (count, start, base) };
+        } else {
+            (arg(c,1) as usize, arg(c,2) as u32, 0)
+        };
+        if count < 3 || count > 1_000_000 { c.gpr.rax = S_OK; return; }
         let data = resource_data().lock().unwrap();
-        if let Some(vb_data) = data.get(&st.vb) {
-            let indices = if (slot == 12 || slot == 20) && st.ib != 0 {
-                data.get(&st.ib).map(|d| read_indices(d, st.ib_format, st.ib_offset, start, count))
-                    .unwrap_or_default()
-            } else { Vec::new() };
-            let verts = extract_positions(vb_data, st.stride, st.vb_offset,
-                &indices, if indices.is_empty() { start } else { 0 }, base, count);
-            if n < 20 {
-                crate::glog!("[gow.vk.native.d3d11]   fed {} verts sample={:?}", verts.len(),
-                    &verts[..verts.len().min(4)]);
+        let Some(vb_data) = data.get(&st.vb) else { c.gpr.rax = S_OK; return; };
+        let indices = if (slot == 12 || slot == 20) && st.ib != 0 {
+            data.get(&st.ib).map(|d| read_indices(d, st.ib_format, st.ib_offset, start, count))
+                .unwrap_or_default()
+        } else { Vec::new() };
+        if slot == 13 {
+            let bb = state().lock().unwrap().backbuffer_obj;
+            let to_bb = st.rtvs.iter().any(|&r|
+                clear_targets_backbuffer(r, bb, &view_resource().lock().unwrap()));
+            if to_bb {
+                let verts = extract_positions(vb_data, st.stride, st.vb_offset,
+                    &indices, start, base, count);
+                if verts.len() >= 3 {
+                    frame_stats().lock().unwrap().verts_fed += verts.len() as u64;
+                    crate::vk_native::bridge::draw_triangle_strip_vertices(verts);
+                }
             }
-            if verts.len() >= 3 {
-                frame_stats().lock().unwrap().verts_fed += verts.len() as u64;
-                crate::vk_native::bridge::draw_triangle_strip_vertices(verts);
+            c.gpr.rax = S_OK; return;
+        }
+        let pts = extract_positions3(vb_data, st.stride, st.vb_offset,
+            &indices, if indices.is_empty() { start } else { 0 }, base, count);
+        if pts.len() < 3 { c.gpr.rax = S_OK; return; }
+        // Locate (or reuse) the MVP in the bound constant buffers.
+        let cbs: Vec<(usize, u64)> = st.vs_cbs.iter().enumerate()
+            .filter(|(_, &v)| v != 0).map(|(i, &v)| (i, v))
+            .chain(st.ps_cbs.iter().enumerate()
+                .filter(|(_, &v)| v != 0).map(|(i, &v)| (100 + i, v)))
+            .collect();
+        let mut chosen: Option<(usize, usize, bool, f32)> = None;
+        for &(kind, cb) in &cbs {
+            let cached = mvp_cache().lock().unwrap().get(&(st.vs, cb)).copied();
+            if let Some((k, off, cm)) = cached {
+                if k == kind {
+                    if let Some(m) = data.get(&cb).and_then(|d| read_matrix(d, off, cm)) {
+                        let (_, frac) = project_points(&m, &pts[..pts.len().min(96)]);
+                        if frac >= 0.5 { chosen = Some((kind, off, cm, frac)); break; }
+                    }
+                }
             }
+        }
+        if chosen.is_none() {
+            for &(kind, cb) in &cbs {
+                if let Some(d) = data.get(&cb) {
+                    if let Some((off, cm, frac)) = find_mvp(d, &pts) {
+                        if chosen.map(|(_, _, _, f)| frac > f).unwrap_or(true) {
+                            chosen = Some((kind, off, cm, frac));
+                        }
+                    }
+                }
+            }
+            if let Some((kind, off, cm, frac)) = chosen {
+                let cb = cbs.iter().find(|&&(k, _)| k == kind).map(|&(_, v)| v).unwrap_or(0);
+                mvp_cache().lock().unwrap().insert((st.vs, cb), (kind, off, cm));
+                static LOGGED: AtomicU64 = AtomicU64::new(0);
+                if LOGGED.fetch_add(1, Ordering::Relaxed) < 40 {
+                    crate::glog!("[gow.vk.native.d3d11] MVP found vs=0x{:x} cb_kind={kind} cb=0x{cb:x} off={off} col_major={cm} frac={frac:.2} pts={} sample={:?}",
+                        st.vs, pts.len(), &pts[..pts.len().min(3)]);
+                }
+            }
+        }
+        let Some((kind, off, cm, _)) = chosen else {
+            static LOGGED: AtomicU64 = AtomicU64::new(0);
+            if LOGGED.fetch_add(1, Ordering::Relaxed) < 20 {
+                crate::glog!("[gow.vk.native.d3d11] no MVP slot={slot} vs=0x{:x} pts={} stride={} cbs={cbs:?} sample={:?}",
+                    st.vs, pts.len(), st.stride, &pts[..pts.len().min(3)]);
+            }
+            c.gpr.rax = S_OK; return;
+        };
+        let cb = cbs.iter().find(|&&(k, _)| k == kind).map(|&(_, v)| v).unwrap_or(0);
+        let Some(m) = data.get(&cb).and_then(|d| read_matrix(d, off, cm)) else {
+            c.gpr.rax = S_OK; return;
+        };
+        drop(data);
+        let (ndc, _) = project_points(&m, &pts);
+        // Flat colour per draw from the VS identity (diagnostic shading).
+        let h = (st.vs ^ st.ps).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let col = [0.35 + ((h >> 16) & 0xff) as f32 / 400.0,
+                   0.35 + ((h >> 24) & 0xff) as f32 / 400.0,
+                   0.35 + ((h >> 32) & 0xff) as f32 / 400.0];
+        let mut fv = frame_verts().lock().unwrap();
+        let mut fed = 0usize;
+        for tri in ndc.chunks_exact(3) {
+            if tri.iter().all(|p| p.iter().all(|v| v.is_finite())
+                && p[0].abs() <= 1.5 && p[1].abs() <= 1.5) {
+                for p in tri {
+                    fv.push([p[0], -p[1], p[2], col[0], col[1], col[2]]);
+                }
+                fed += 3;
+            }
+            if fv.len() >= 600_000 { break; }
+        }
+        if fed > 0 {
+            frame_stats().lock().unwrap().verts_fed += fed as u64;
         }
         c.gpr.rax = S_OK;
     })
@@ -1361,10 +1565,13 @@ fn make_d3d11_context() -> u64 {
         }
         c.gpr.rax = S_OK; });
     let set_vs_cb = hostcall::register(|cpu| unsafe {
+        // VSSetConstantBuffers(this, StartSlot, NumBuffers, ppCBs)
         let c = &mut *cpu;
-        let pp = arg(c, 3);
-        if pp != 0 && crate::dispatch::plausible_mem(pp, 8) {
-            ctx_state().lock().unwrap().vs_cb0 = *(pp as *const u64);
+        let (start, num, pp) = (arg(c, 1) as usize, arg(c, 2) as usize, arg(c, 3));
+        if pp != 0 && num <= 14 && crate::dispatch::plausible_mem(pp, (num * 8) as u64) {
+            let mut st = ctx_state().lock().unwrap();
+            if st.vs_cbs.len() < start + num { st.vs_cbs.resize(start + num, 0); }
+            for i in 0..num { st.vs_cbs[start + i] = *((pp as *const u64).add(i)); }
         }
         c.gpr.rax = S_OK; });
     hostcall::build_vtable(
@@ -1616,6 +1823,31 @@ mod tests {
         // Out-of-clip positions are dropped, not clamped into fake geometry.
         let far = super::extract_positions(&vb, 12, 0, &[], 0, 0, 4);
         assert_eq!(far.len(), 4);
+    }
+
+    #[test]
+    fn find_mvp_locates_perspective_matrix_in_cb() {
+        // CB: 64B junk, then row-major MVP (scale 0.5, w = z), then junk.
+        let mut cb = vec![0u8; 64];
+        let m: [[f32; 4]; 4] = [
+            [0.5, 0.0, 0.0, 0.0],
+            [0.0, 0.5, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 1.0],
+            [0.0, 0.0, 0.0, 0.0],
+        ];
+        for row in m { for v in row { cb.extend_from_slice(&v.to_le_bytes()); } }
+        cb.extend_from_slice(&[0u8; 64]);
+        let pts = [[-1.0, -1.0, 2.0], [1.0, -1.0, 2.0], [0.0, 1.0, 2.0], [0.5, 0.5, 4.0]];
+        let (off, cm, frac) = super::find_mvp(&cb, &pts).expect("mvp found");
+        assert_eq!(off, 64);
+        assert!(!cm);
+        assert!(frac >= 0.99);
+        let mat = super::read_matrix(&cb, off, cm).unwrap();
+        let (ndc, _) = super::project_points(&mat, &pts);
+        assert!((ndc[0][0] + 0.25).abs() < 1e-6);
+        assert!((ndc[0][2] - 1.0).abs() < 1e-6);
+        // No matrix in zeroed CB: honest None, not a fake identity.
+        assert!(super::find_mvp(&vec![0u8; 256], &pts).is_none());
     }
 
     #[test]
