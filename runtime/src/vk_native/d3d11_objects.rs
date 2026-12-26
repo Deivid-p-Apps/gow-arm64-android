@@ -813,6 +813,13 @@ fn mvp_cache() -> &'static Mutex<std::collections::HashMap<(u64, u64), (usize, u
     M.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
 }
 
+/// VS that failed MVP search, with draw count at last attempt: retry only
+/// every 200 draws of that VS (CB contents may gain a matrix later), so a
+/// miss does not rescan every CB on every one of 1560 draws/frame.
+fn mvp_miss() -> &'static Mutex<std::collections::HashMap<u64, u64>> {
+    static M: OnceLock<Mutex<std::collections::HashMap<u64, u64>>> = OnceLock::new();
+    M.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
 fn pair_cache() -> &'static Mutex<std::collections::HashMap<u64,
     (u64, usize, bool, u64, usize, bool)>> {
     static M: OnceLock<Mutex<std::collections::HashMap<u64,
@@ -1298,7 +1305,11 @@ fn make_draw_handler(slot: usize) -> u64 {
                 }
             }
         }
-        if chosen.is_none() {
+        let miss_recent = {
+            let miss = mvp_miss().lock().unwrap();
+            miss.get(&st.vs).map(|&at| n.saturating_sub(at) < 200).unwrap_or(false)
+        };
+        if chosen.is_none() && !miss_recent {
             for &(kind, cb) in &cbs {
                 if let Some(d) = data.get(&cb) {
                     if let Some((off, cm, frac)) = find_mvp(d, &pts) {
@@ -1330,7 +1341,7 @@ fn make_draw_handler(slot: usize) -> u64 {
             None => {
                 let cached = pair_cache().lock().unwrap().get(&st.vs).copied();
                 let pair = cached.or_else(|| {
-                    if pts.len() < 12 { return None; }
+                    if pts.len() < 12 || miss_recent { return None; }
                     let bufs: Vec<(u64, &[u8])> = cbs.iter()
                         .filter_map(|&(_, cb)| data.get(&cb).map(|d| (cb, d.as_slice())))
                         .collect();
@@ -1353,8 +1364,11 @@ fn make_draw_handler(slot: usize) -> u64 {
                         }
                     }
                     None => {
+                        if !miss_recent {
+                            mvp_miss().lock().unwrap().insert(st.vs, n);
+                        }
                         static LOGGED: AtomicU64 = AtomicU64::new(0);
-                        if LOGGED.fetch_add(1, Ordering::Relaxed) < 20 {
+                        if pts.len() >= 12 && LOGGED.fetch_add(1, Ordering::Relaxed) < 20 {
                             crate::glog!("[gow.vk.native.d3d11] no MVP slot={slot} vs=0x{:x} pts={} stride={} cbs={cbs:?} sample={:?}",
                                 st.vs, pts.len(), st.stride, &pts[..pts.len().min(3)]);
                             for &(_, cb) in &cbs {
