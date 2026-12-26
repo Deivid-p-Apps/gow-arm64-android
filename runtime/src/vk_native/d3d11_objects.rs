@@ -755,6 +755,50 @@ pub fn find_mvp(data: &[u8], pts: &[[f32; 3]]) -> Option<(usize, bool, f32)> {
     best.filter(|(_, _, f)| *f >= 0.5)
 }
 
+/// Compose two row-vector matrices: p*(A*B) == (p*A)*B.
+pub fn compose(a: &[[f32; 4]; 4], b: &[[f32; 4]; 4]) -> [[f32; 4]; 4] {
+    let mut m = [[0f32; 4]; 4];
+    for i in 0..4 { for j in 0..4 {
+        m[i][j] = (0..4).map(|k| a[i][k] * b[k][j]).sum();
+    } }
+    m
+}
+
+/// Search pairs of 64B-aligned matrices across CBs whose composition
+/// projects `pts` into clip (world and viewProj stored separately).
+/// Returns (cb_a, off_a, cm_a, cb_b, off_b, cm_b, frac).
+pub fn find_mvp_pair(cbs: &[(u64, &[u8])], pts: &[[f32; 3]])
+    -> Option<(u64, usize, bool, u64, usize, bool, f32)> {
+    if pts.len() < 3 { return None; }
+    let sample = &pts[..pts.len().min(64)];
+    let mut mats: Vec<(u64, usize, bool, [[f32; 4]; 4])> = Vec::new();
+    for &(cb, data) in cbs {
+        let mut off = 0usize;
+        while off + 64 <= data.len() {
+            for cm in [false, true] {
+                if let Some(m) = read_matrix(data, off, cm) {
+                    let off_diag: f32 = (0..4).map(|i| (0..4)
+                        .filter(|&j| j != i).map(|j| m[i][j].abs()).sum::<f32>()).sum();
+                    if off_diag >= 1.0e-4 { mats.push((cb, off, cm, m)); }
+                }
+            }
+            off += 64;
+        }
+    }
+    let mut best = None;
+    for (ca, oa, cma, a) in &mats {
+        for (cb, ob, cmb, b) in &mats {
+            if ca == cb && oa == ob && cma == cmb { continue; }
+            let m = compose(a, b);
+            let (_, frac) = project_points(&m, sample);
+            if frac >= 0.5 && best.map(|t: (u64, usize, bool, u64, usize, bool, f32)| frac > t.6).unwrap_or(true) {
+                best = Some((*ca, *oa, *cma, *cb, *ob, *cmb, frac));
+            }
+        }
+    }
+    best
+}
+
 /// Transformed guest triangles accumulated for the current frame
 /// (ndc x, ndc y, ndc z, r, g, b), flushed once at Present.
 fn frame_verts() -> &'static Mutex<Vec<[f32; 6]>> {
@@ -766,6 +810,13 @@ fn frame_verts() -> &'static Mutex<Vec<[f32; 6]>> {
 fn mvp_cache() -> &'static Mutex<std::collections::HashMap<(u64, u64), (usize, usize, bool)>> {
     static M: OnceLock<Mutex<std::collections::HashMap<(u64, u64), (usize, usize, bool)>>> =
         OnceLock::new();
+    M.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
+
+fn pair_cache() -> &'static Mutex<std::collections::HashMap<u64,
+    (u64, usize, bool, u64, usize, bool)>> {
+    static M: OnceLock<Mutex<std::collections::HashMap<u64,
+        (u64, usize, bool, u64, usize, bool)>>> = OnceLock::new();
     M.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
 }
 
@@ -1267,17 +1318,59 @@ fn make_draw_handler(slot: usize) -> u64 {
                 }
             }
         }
-        let Some((kind, off, cm, _)) = chosen else {
-            static LOGGED: AtomicU64 = AtomicU64::new(0);
-            if LOGGED.fetch_add(1, Ordering::Relaxed) < 20 {
-                crate::glog!("[gow.vk.native.d3d11] no MVP slot={slot} vs=0x{:x} pts={} stride={} cbs={cbs:?} sample={:?}",
-                    st.vs, pts.len(), st.stride, &pts[..pts.len().min(3)]);
+        // Resolve the transform: single MVP, else a cached/searched pair.
+        let m: [[f32; 4]; 4] = match chosen {
+            Some((kind, off, cm, _)) => {
+                let cb = cbs.iter().find(|&&(k, _)| k == kind).map(|&(_, v)| v).unwrap_or(0);
+                match data.get(&cb).and_then(|d| read_matrix(d, off, cm)) {
+                    Some(m) => m,
+                    None => { c.gpr.rax = S_OK; return; }
+                }
             }
-            c.gpr.rax = S_OK; return;
-        };
-        let cb = cbs.iter().find(|&&(k, _)| k == kind).map(|&(_, v)| v).unwrap_or(0);
-        let Some(m) = data.get(&cb).and_then(|d| read_matrix(d, off, cm)) else {
-            c.gpr.rax = S_OK; return;
+            None => {
+                let cached = pair_cache().lock().unwrap().get(&st.vs).copied();
+                let pair = cached.or_else(|| {
+                    if pts.len() < 12 { return None; }
+                    let bufs: Vec<(u64, &[u8])> = cbs.iter()
+                        .filter_map(|&(_, cb)| data.get(&cb).map(|d| (cb, d.as_slice())))
+                        .collect();
+                    let found = find_mvp_pair(&bufs, &pts);
+                    if let Some((ca, oa, cma, cb2, ob, cmb, frac)) = found {
+                        pair_cache().lock().unwrap()
+                            .insert(st.vs, (ca, oa, cma, cb2, ob, cmb));
+                        crate::glog!("[gow.vk.native.d3d11] MVP pair vs=0x{:x} a=0x{ca:x}+{oa} cm={cma} b=0x{cb2:x}+{ob} cm={cmb} frac={frac:.2} pts={}",
+                            st.vs, pts.len());
+                        Some((ca, oa, cma, cb2, ob, cmb))
+                    } else { None }
+                });
+                match pair {
+                    Some((ca, oa, cma, cb2, ob, cmb)) => {
+                        let a = data.get(&ca).and_then(|d| read_matrix(d, oa, cma));
+                        let b = data.get(&cb2).and_then(|d| read_matrix(d, ob, cmb));
+                        match (a, b) {
+                            (Some(a), Some(b)) => compose(&a, &b),
+                            _ => { c.gpr.rax = S_OK; return; }
+                        }
+                    }
+                    None => {
+                        static LOGGED: AtomicU64 = AtomicU64::new(0);
+                        if LOGGED.fetch_add(1, Ordering::Relaxed) < 20 {
+                            crate::glog!("[gow.vk.native.d3d11] no MVP slot={slot} vs=0x{:x} pts={} stride={} cbs={cbs:?} sample={:?}",
+                                st.vs, pts.len(), st.stride, &pts[..pts.len().min(3)]);
+                            for &(_, cb) in &cbs {
+                                if let Some(d) = data.get(&cb) {
+                                    let floats: Vec<f32> = d.chunks_exact(4).take(64)
+                                        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+                                        .collect();
+                                    crate::glog!("[gow.vk.native.d3d11]   cb=0x{cb:x} len={} f32[0..64]={floats:?}",
+                                        d.len());
+                                }
+                            }
+                        }
+                        c.gpr.rax = S_OK; return;
+                    }
+                }
+            }
         };
         drop(data);
         let (ndc, _) = project_points(&m, &pts);
