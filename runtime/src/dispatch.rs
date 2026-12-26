@@ -1683,6 +1683,93 @@ pub static LAST_JOB_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomi
 pub static LAST_GROUP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static LAST_GROUP_RA: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Scale a guest Lua GC wall-clock budget (microseconds). Capped at
+/// 1s so a bad env value cannot wedge a frame forever.
+pub fn lua_gc_budget_scaled(budget_us: u64, scale: u64) -> u64 {
+    budget_us.saturating_mul(scale.max(1)).min(1_000_000)
+}
+
+fn lua_gc_budget_scale() -> u64 {
+    static SCALE: OnceLock<u64> = OnceLock::new();
+    *SCALE.get_or_init(|| {
+        std::env::var("GOW_LUA_GC_BUDGET_SCALE")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .filter(|&v| v >= 1)
+            .unwrap_or(1)
+    })
+}
+
+/// Per-VM Lua allocator / GC counters for GOW_GCTRACE.
+/// alloc[ud] = [calls, net_bytes, gross_new, gross_old]
+/// gc[L]     = [budget_calls, luaC_steps, step_calls, budget_us_sum]
+fn lua_gc_hook(c: &mut GowCpu, rva: u32) {
+    static GC: OnceLock<Mutex<HashMap<u64, [i64; 4]>>> = OnceLock::new();
+    let trace = std::env::var_os("GOW_GCTRACE").is_some();
+    if rva == 0x5a6fc0 {
+        let scale = lua_gc_budget_scale();
+        if scale > 1 {
+            c.gpr.r8 = lua_gc_budget_scaled(c.gpr.r8, scale);
+        }
+        if !trace { return; }
+        let l = c.gpr.rdx;
+        let (calls, steps, step_calls, budget_sum) = {
+            let mut m = GC.get_or_init(|| Mutex::new(HashMap::new())).lock().unwrap();
+            let e = m.entry(l).or_default();
+            e[0] += 1;
+            e[3] += c.gpr.r8 as i64;
+            (e[0], e[1], e[2], e[3])
+        };
+        if calls <= 3 || calls % 300 == 0 {
+            let rd = |a: u64| -> i64 {
+                if plausible_mem(a, 8) { unsafe { *(a as *const i64) } } else { 0 }
+            };
+            let rb = |a: u64| -> u64 {
+                if plausible_mem(a, 1) { unsafe { *(a as *const u8) as u64 } } else { 0 }
+            };
+            let g = rd(l + 0x18) as u64;
+            crate::glog!("[gow.gc] L=0x{l:x} calls={calls} steps={steps} step_calls={step_calls} budget_us={} scale={scale} budget_sum={budget_sum} totalbytes={} gcdebt={} gcstate={} gckind={} gcrunning={}",
+                c.gpr.r8, rd(g + 0x10), rd(g + 0x18),
+                rb(g + 0x55), rb(g + 0x56), rb(g + 0x57));
+        }
+        return;
+    }
+    if !trace { return; }
+    if rva == 0x9f3280 || rva == 0x5a6ed0 {
+        let l = if rva == 0x9f3280 { c.gpr.rcx } else { c.gpr.rdx };
+        let (steps, step_calls) = {
+            let mut m = GC.get_or_init(|| Mutex::new(HashMap::new())).lock().unwrap();
+            let e = m.entry(l).or_default();
+            if rva == 0x9f3280 { e[1] += 1; } else { e[2] += 1; }
+            (e[1], e[2])
+        };
+        if rva == 0x9f3280 && steps % 3000 == 0 {
+            let rd = |a: u64| -> i64 {
+                if plausible_mem(a, 8) { unsafe { *(a as *const i64) } } else { 0 }
+            };
+            let g = rd(l + 0x18) as u64;
+            crate::glog!("[gow.gc] step L=0x{l:x} steps={steps} step_calls={step_calls} totalbytes={} gcdebt={}",
+                rd(g + 0x10), rd(g + 0x18));
+        }
+        return;
+    }
+    // rva == 0x5a6120: Lua allocator (ud, ptr, osize, nsize)
+    static ALLOC: OnceLock<Mutex<HashMap<u64, [i64; 4]>>> = OnceLock::new();
+    let ud = c.gpr.rcx;
+    let (calls, net, gross_new, gross_old) = {
+        let mut m = ALLOC.get_or_init(|| Mutex::new(HashMap::new())).lock().unwrap();
+        let e = m.entry(ud).or_default();
+        e[0] += 1;
+        e[1] += c.gpr.r9 as i64 - c.gpr.r8 as i64;
+        e[2] += c.gpr.r9 as i64;
+        e[3] += c.gpr.r8 as i64;
+        (e[0], e[1], e[2], e[3])
+    };
+    if calls % 200_000 == 0 {
+        crate::glog!("[gow.gc] alloc ud=0x{ud:x} calls={calls} net={net} gross_new={gross_new} gross_old={gross_old}");
+    }
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn gow_trace_enter(cpu: *mut GowCpu, rva: u32) {
     let c = &mut *cpu;
@@ -2301,6 +2388,18 @@ pub unsafe extern "C" fn gow_trace_enter(cpu: *mut GowCpu, rva: u32) {
         crate::glog!("[gow.path] f_{rva:x} rcx=0x{:x}({:?}) rdx=0x{:x}({:?}) r8=0x{:x}({:?}) r9=0x{:x}({:?})",
             c.gpr.rcx, rdstr(c.gpr.rcx), c.gpr.rdx, rdstr(c.gpr.rdx),
             c.gpr.r8, rdstr(c.gpr.r8), c.gpr.r9, rdstr(c.gpr.r9));
+    }
+    // Lua GC cadence (run 249: geometry burst ~frame 5340, then Lua OOM
+    // in the 2MB goheroa00 heap). f_5a6fc0(out,L,budget_us) loops
+    // luaC_step (f_9f3280) until a QPC wall-clock budget expires; each
+    // iteration only retires 3200 bytes of GCdebt. Lifted execution is
+    // ~40x slower than native per frame, so the same wall budget buys
+    // ~40x less GC work per frame while allocation per frame is
+    // unchanged -- the collector starves. GOW_LUA_GC_BUDGET_SCALE
+    // multiplies the guest budget (microseconds) to compensate; the
+    // honest long-term fix is budgeting in guest work/frames.
+    if rva == 0x5a6fc0 || rva == 0x5a6ed0 || rva == 0x9f3280 || rva == 0x5a6120 {
+        lua_gc_hook(c, rva);
     }
     if (rva == 0x9ec6c0 || rva == 0x9ec420) && std::env::var_os("GOW_LUATRACE").is_some() {
         // luaH_resize/rehash: "table overflow" in WAD_R_Perm VM. Log args
@@ -3667,6 +3766,16 @@ mod jmp_stub_tests {
         // imm 0x00: [a0,a0,b0,b0]
         assert_eq!(super::shufps_lanes(a, b, 0x00),
             [0x0000_0000_0000_0000, 0xaaaa_aaaa_aaaa_aaaa]);
+    }
+
+    #[test]
+    fn lua_gc_budget_scale_compensates_lifted_slowdown() {
+        // Guest budget is wall-clock microseconds; lifted frames run
+        // ~40x slower, so scale multiplies it (capped at 1s).
+        assert_eq!(super::lua_gc_budget_scaled(250, 1), 250);
+        assert_eq!(super::lua_gc_budget_scaled(250, 40), 10_000);
+        assert_eq!(super::lua_gc_budget_scaled(250, 0), 250);
+        assert_eq!(super::lua_gc_budget_scaled(u64::MAX, 40), 1_000_000);
     }
 
     #[test]
