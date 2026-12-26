@@ -1187,7 +1187,11 @@ fn make_d3d11_context() -> u64 {
     });
     let ia_vb = hostcall::register(|cpu| unsafe {
         // IASetVertexBuffers(this, StartSlot, NumBuffers, ppVBs, pStrides, pOffsets)
+        // Only StartSlot==0 binds the position buffer we track; a later
+        // slot (instance/normal stream) must not overwrite it -- doing
+        // so left vb=0x206/stride=518 garbage on indirect draws (run 249).
         let c = &mut *cpu;
+        if arg(c, 1) != 0 { c.gpr.rax = S_OK; return; }
         let (pp, strides, offsets) = (arg(c, 3), arg(c, 4), arg(c, 5));
         if pp != 0 && crate::dispatch::plausible_mem(pp, 8) {
             let vb = *(pp as *const u64);
