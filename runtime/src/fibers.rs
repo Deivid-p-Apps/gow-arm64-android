@@ -102,15 +102,30 @@ impl Ctl {
         t.parked = false;
     }
 
-    /// Resume this fiber if it is parked. Granting a running fiber is
-    /// dropped (the switcher still parks): no stale baton may survive
-    /// to short-circuit the target's next switch.
-    fn grant(&self) {
+    /// Resume this fiber if it is parked. Returns whether the baton was
+    /// accepted. Granting a running fiber is rejected (no stale baton may
+    /// survive to short-circuit the target's next switch) -- and the
+    /// switcher must then NOT park either: parking after a rejected grant
+    /// loses an executor forever, with its job outstanding and every queue
+    /// empty (run 246: out20=2, 411 frozen sampler ticks). On Windows the
+    /// target of SwitchToFiber is by construction suspended; "running"
+    /// here means another executor already has it (or our state is off),
+    /// so the only safe move is to keep this executor alive and let the
+    /// scheduler observe/retry.
+    fn grant(&self) -> bool {
         let mut t = self.turn.lock().unwrap_or_else(|e| e.into_inner());
         if (t.parked || t.switching_out) && !t.wake {
             t.wake = true;
             self.cv.notify_all();
+            true
+        } else {
+            false
         }
+    }
+
+    fn is_parked_or_switching_out(&self) -> bool {
+        let t = self.turn.lock().unwrap_or_else(|e| e.into_inner());
+        t.parked || t.switching_out
     }
 }
 
@@ -215,6 +230,11 @@ pub unsafe fn switch(cpu: *mut GowCpu, target: u64) {
         crate::glog!("[gow.fiber] SwitchToFiber(0x{target:x}) unknown handle (current=0x{my_handle:x})");
         return;
     };
+    // Mark switching_out before the prologue (registry/TLS/env): during
+    // that window another executor may pick this fiber from the engine
+    // pool and switch to it; a grant landing then must be accepted, not
+    // dropped as "running" while we go on to park (run 246 window).
+    my_ctl.turn.lock().unwrap_or_else(|e| e.into_inner()).switching_out = true;
     // Remember us so a target that returns can hand back.
     tc.return_to.store(my_handle, Ordering::Relaxed);
     my_ctl.cpu.store(cpu as u64, Ordering::Relaxed);
@@ -226,7 +246,11 @@ pub unsafe fn switch(cpu: *mut GowCpu, target: u64) {
         std::thread::sleep(std::time::Duration::from_millis(1));
     }
     let tcpu = tc.cpu.load(Ordering::Relaxed);
-    if tcpu != 0 && !cpu.is_null() && !tc.is_convert.load(Ordering::Relaxed) {
+    // Only hand TLS to a suspended target: writing TEB+0x58 of a fiber
+    // that is running on another host thread corrupts its allocator
+    // pool index / current-fiber slot mid-job.
+    if tcpu != 0 && !cpu.is_null() && !tc.is_convert.load(Ordering::Relaxed)
+        && tc.is_parked_or_switching_out() {
         let caller_tls = *(((*cpu).teb + 0x58) as *const u64);
         let target_teb = (*(tcpu as *mut GowCpu)).teb;
         if caller_tls != 0 && target_teb != 0 {
@@ -242,11 +266,24 @@ pub unsafe fn switch(cpu: *mut GowCpu, target: u64) {
         crate::glog!("[gow.fiber] switch from=0x{my_handle:x} to=0x{target:x} target_parked={parked} target_wake={wake} caller_rva=0x{:x}",
             crate::crashlog::current_rva());
     }
-    my_ctl.turn.lock().unwrap_or_else(|e| e.into_inner()).switching_out = true;
     let lt = crate::threads::lock_tid();
     my_ctl.lock_tid.store(lt, Ordering::Relaxed);
-    tc.lock_tid.store(lt, Ordering::Relaxed);
-    tc.grant();
+    if tc.is_parked_or_switching_out() {
+        tc.lock_tid.store(lt, Ordering::Relaxed);
+    }
+    if !tc.grant() {
+        // Target already running elsewhere: do not park. Parking here
+        // is how an executor (and its outstanding job) vanished in
+        // run 246. Clear switching_out and return as an instant yield.
+        static REJECTED: AtomicU64 = AtomicU64::new(0);
+        let n = REJECTED.fetch_add(1, Ordering::Relaxed) + 1;
+        if n <= 20 || n % 1000 == 0 {
+            crate::glog!("[gow.fiber] grant rejected #{n} from=0x{my_handle:x} to=0x{target:x} (target running; switcher stays alive) caller_rva=0x{:x}",
+                crate::crashlog::current_rva());
+        }
+        my_ctl.turn.lock().unwrap_or_else(|e| e.into_inner()).switching_out = false;
+        return;
+    }
     my_ctl.wait_turn();
     crate::threads::set_lock_tid(my_ctl.lock_tid.load(Ordering::Relaxed));
 }
@@ -280,6 +317,18 @@ mod tests {
             "wait_turn consumed a stale grant");
         b.grant();
         assert!(rx.recv_timeout(Duration::from_secs(2)).is_ok());
+    }
+
+    #[test]
+    fn grant_to_running_fiber_is_rejected_so_switcher_stays_alive() {
+        // Run 246: switcher parked after its grant was dropped, losing
+        // an executor with a job outstanding. grant() must report the
+        // rejection so switch() can return instead of parking.
+        let b = Ctl::new_running();
+        assert!(!b.grant(), "grant to running fiber must be rejected");
+        let parked = Ctl::new();
+        assert!(parked.grant(), "grant to parked fiber must be accepted");
+        assert!(!parked.grant(), "double grant must be rejected");
     }
 
     #[test]
