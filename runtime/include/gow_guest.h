@@ -172,4 +172,47 @@ void     gow_unimpl(GowCpu* cpu, uint32_t rva, uint32_t mnemonic);
 /* Drive recompiled code starting at a function entry RVA. */
 void     gow_run(GowCpu* cpu, uint32_t entry_rva);
 
+/* Backward compatibility with previously generated shards: several helpers
+ * gained an argument (explicit src / width / rep) after the CI shard asset
+ * was lifted. Accept the old call forms with the old semantics (src=dst,
+ * width=64, rep=0) so old generated C still compiles and links against the
+ * current runtime; new generated code uses the full signatures above. */
+#define GOW_PICK3(_1,_2,_3,NAME,...) NAME
+#define GOW_PICK4(_1,_2,_3,_4,NAME,...) NAME
+#define GOW_PICK5(_1,_2,_3,_4,_5,NAME,...) NAME
+static inline void gow_xmm_rsqrt_2(GowCpu* cpu, int dst) { gow_xmm_rsqrt(cpu, dst, dst); }
+static inline void gow_xmm_rcp_2(GowCpu* cpu, int dst) { gow_xmm_rcp(cpu, dst, dst); }
+static inline void gow_xmm_sqrt_4(GowCpu* cpu, int dst, uint32_t d, uint32_t s) {
+    gow_xmm_sqrt(cpu, dst, dst, d, s);
+}
+static inline void gow_xmm_cvt_g2x_4(GowCpu* cpu, int dst, uint32_t op, uint64_t v) {
+    gow_xmm_cvt_g2x(cpu, dst, op, v, 64);
+}
+static inline uint64_t gow_xmm_cvt_x2g_3(GowCpu* cpu, int src, uint32_t op) {
+    return gow_xmm_cvt_x2g(cpu, src, op, 64);
+}
+static inline void gow_stos_2(GowCpu* cpu, uint32_t size) { gow_stos(cpu, size, 0); }
+static inline void gow_movs_2(GowCpu* cpu, uint32_t size) { gow_movs(cpu, size, 0); }
+static inline void gow_lods_2(GowCpu* cpu, uint32_t size) { gow_lods(cpu, size, 0); }
+static inline void gow_scas_2(GowCpu* cpu, uint32_t size) { gow_scas(cpu, size, 0); }
+static inline void gow_cmps_2(GowCpu* cpu, uint32_t size) { gow_cmps(cpu, size, 0); }
+static inline void gow_xmm_roundps_3(GowCpu* cpu, int reg, uint32_t imm) {
+    gow_xmm_roundps(cpu, reg, reg, imm);
+}
+static inline void gow_xmm_movshdup_2(GowCpu* cpu, int reg) { gow_xmm_movshdup(cpu, reg, reg); }
+static inline void gow_xmm_movsldup_2(GowCpu* cpu, int reg) { gow_xmm_movsldup(cpu, reg, reg); }
+#define gow_xmm_rsqrt(...)    GOW_PICK3(__VA_ARGS__, gow_xmm_rsqrt, gow_xmm_rsqrt_2)(__VA_ARGS__)
+#define gow_xmm_rcp(...)      GOW_PICK3(__VA_ARGS__, gow_xmm_rcp, gow_xmm_rcp_2)(__VA_ARGS__)
+#define gow_xmm_sqrt(...)     GOW_PICK5(__VA_ARGS__, gow_xmm_sqrt, gow_xmm_sqrt_4)(__VA_ARGS__)
+#define gow_xmm_cvt_g2x(...)  GOW_PICK5(__VA_ARGS__, gow_xmm_cvt_g2x, gow_xmm_cvt_g2x_4)(__VA_ARGS__)
+#define gow_xmm_cvt_x2g(...)  GOW_PICK4(__VA_ARGS__, gow_xmm_cvt_x2g, gow_xmm_cvt_x2g_3)(__VA_ARGS__)
+#define gow_stos(...)         GOW_PICK3(__VA_ARGS__, gow_stos, gow_stos_2)(__VA_ARGS__)
+#define gow_movs(...)         GOW_PICK3(__VA_ARGS__, gow_movs, gow_movs_2)(__VA_ARGS__)
+#define gow_lods(...)         GOW_PICK3(__VA_ARGS__, gow_lods, gow_lods_2)(__VA_ARGS__)
+#define gow_scas(...)         GOW_PICK3(__VA_ARGS__, gow_scas, gow_scas_2)(__VA_ARGS__)
+#define gow_cmps(...)         GOW_PICK3(__VA_ARGS__, gow_cmps, gow_cmps_2)(__VA_ARGS__)
+#define gow_xmm_roundps(...)  GOW_PICK4(__VA_ARGS__, gow_xmm_roundps, gow_xmm_roundps_3)(__VA_ARGS__)
+#define gow_xmm_movshdup(...) GOW_PICK3(__VA_ARGS__, gow_xmm_movshdup, gow_xmm_movshdup_2)(__VA_ARGS__)
+#define gow_xmm_movsldup(...) GOW_PICK3(__VA_ARGS__, gow_xmm_movsldup, gow_xmm_movsldup_2)(__VA_ARGS__)
+
 #endif
