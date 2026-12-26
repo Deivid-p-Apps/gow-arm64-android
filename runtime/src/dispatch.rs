@@ -1802,7 +1802,10 @@ fn lua_gc_hook(c: &mut GowCpu, rva: u32) {
     }
     // L is 0 on the first alloc (lua_newstate itself); force on every
     // alloc once L exists, in case the engine resets it to manual.
-    if std::env::var_os("GOW_LUA_GCRUNNING").is_some()
+    // Default on (run 252: guest progressed past the burst, created
+    // For100_River/golog/goboat/For075_Lighting VMs, draws doubled;
+    // without it Lua OOM wedged progression). GOW_LUA_GCRUNNING=0 opts out.
+    if std::env::var("GOW_LUA_GCRUNNING").map(|v| v != "0").unwrap_or(true)
         && l != 0 && plausible_mem(g + 0x57, 1)
         && unsafe { *((g + 0x57) as *const u8) } == 0
     {
