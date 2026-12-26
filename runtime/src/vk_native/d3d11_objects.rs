@@ -1584,6 +1584,20 @@ fn make_d3d11_context() -> u64 {
             let info = texture_info().lock().unwrap().get(&dst).copied();
             crate::glog!("[gow.vk.native.d3d11] UpdateSubresource dst=0x{dst:x} info={info:?} pitch={pitch}");
         }
+        if texture_info().lock().unwrap().get(&dst).is_none() {
+            // Buffer (constant/vertex/index): copy src into the backing
+            // store. Ignoring this left every CB zeroed, so no MVP existed
+            // in bound constant buffers at geometry time.
+            if src != 0 {
+                if let Some(data) = resource_data().lock().unwrap().get_mut(&dst) {
+                    let n = data.len();
+                    if crate::dispatch::plausible_mem(src, n as u64) {
+                        std::ptr::copy_nonoverlapping(src as *const u8,
+                            data.as_mut_ptr(), n);
+                    }
+                }
+            }
+        }
         if let Some(&(w, h, fmt)) = texture_info().lock().unwrap().get(&dst) {
             let bpp = format_bpp(fmt);
             if bpp > 0 && src != 0 && pitch >= w as usize * bpp {
@@ -1619,6 +1633,15 @@ fn make_d3d11_context() -> u64 {
         if LOGGED.fetch_add(1, Ordering::Relaxed) < 20 {
             crate::glog!("[gow.vk.native.d3d11] CopyResource dst=0x{:x} src=0x{:x} bb=0x{:x}",
                 arg(c,1), arg(c,2), state().lock().unwrap().backbuffer_obj);
+        }
+        // Buffer/texture backing copy (staging uploads land here).
+        let (dst, src) = (arg(c, 1), arg(c, 2));
+        let mut data = resource_data().lock().unwrap();
+        if let Some(src_data) = data.get(&src).cloned() {
+            if let Some(dst_data) = data.get_mut(&dst) {
+                let n = dst_data.len().min(src_data.len());
+                dst_data[..n].copy_from_slice(&src_data[..n]);
+            }
         }
         c.gpr.rax = S_OK; });
     let set_vp = hostcall::register(|cpu| unsafe {
