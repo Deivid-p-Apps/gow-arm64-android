@@ -1289,6 +1289,15 @@ fn make_draw_handler(slot: usize) -> u64 {
             }
             c.gpr.rax = S_OK; return;
         }
+        // Main-camera pass only: internal render viewport is 428x240;
+        // 384x384 is the shadow pass, 240x135 quarter-res post, 1280x720
+        // composite/UI. Mixing passes produced the streak frame.
+        // GOW_GEO_VP_W overrides the accepted viewport width (0 = all).
+        let vp_w = std::env::var("GOW_GEO_VP_W").ok()
+            .and_then(|v| v.parse::<f32>().ok()).unwrap_or(428.0);
+        if vp_w > 0.0 && (st.viewport[2] - vp_w).abs() > 1.0 {
+            c.gpr.rax = S_OK; return;
+        }
         let pts = extract_positions3(vb_data, st.stride, st.vb_offset,
             &indices, if indices.is_empty() { start } else { 0 }, base, count);
         if pts.len() < 3 { c.gpr.rax = S_OK; return; }
