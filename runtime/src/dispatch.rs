@@ -1799,9 +1799,19 @@ fn lua_gc_hook(c: &mut GowCpu, rva: u32) {
         if trace {
             crate::glog!("[gow.gc] vm ud=0x{ud:x} L=0x{l:x} name={name:?} heap=0x{heap:x} heap_size={heap_size} gcrunning={gcrunning}");
         }
-        if std::env::var_os("GOW_LUA_GCRUNNING").is_some() && plausible_mem(g + 0x57, 1) {
-            unsafe { *((g + 0x57) as *mut u8) = 1; }
-            crate::glog!("[gow.gc] forced gcrunning=1 ud=0x{ud:x} L=0x{l:x} name={name:?} was={gcrunning}");
+    }
+    // L is 0 on the first alloc (lua_newstate itself); force on every
+    // alloc once L exists, in case the engine resets it to manual.
+    if std::env::var_os("GOW_LUA_GCRUNNING").is_some()
+        && l != 0 && plausible_mem(g + 0x57, 1)
+        && unsafe { *((g + 0x57) as *const u8) } == 0
+    {
+        unsafe { *((g + 0x57) as *mut u8) = 1; }
+        static FORCED: OnceLock<Mutex<std::collections::HashSet<u64>>> = OnceLock::new();
+        if FORCED.get_or_init(|| Mutex::new(std::collections::HashSet::new()))
+            .lock().unwrap().insert(ud)
+        {
+            crate::glog!("[gow.gc] forced gcrunning=1 ud=0x{ud:x} L=0x{l:x}");
         }
     }
     if trace && calls % 50_000 == 0 {
