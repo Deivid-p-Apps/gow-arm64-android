@@ -1414,8 +1414,8 @@ fn make_draw_handler(slot: usize) -> u64 {
             // near-plane streaks otherwise cover the frame.
             let area = ((tri[1][0] - tri[0][0]) * (tri[2][1] - tri[0][1])
                 - (tri[2][0] - tri[0][0]) * (tri[1][1] - tri[0][1])).abs() / 2.0;
-            if area <= 2.0 && tri.iter().all(|p| p.iter().all(|v| v.is_finite())
-                && p[0].abs() <= 1.5 && p[1].abs() <= 1.5
+            if area <= 0.5 && tri.iter().all(|p| p.iter().all(|v| v.is_finite())
+                && p[0].abs() <= 1.02 && p[1].abs() <= 1.02
                 && (-0.2..=1.2).contains(&p[2])) {
                 for p in tri {
                     fv.push([p[0], -p[1], p[2], col[0], col[1], col[2]]);
