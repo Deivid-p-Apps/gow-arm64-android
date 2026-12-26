@@ -1088,7 +1088,7 @@ fn make_swapchain() -> u64 {
                 });
                 // Cap samples evenly across the far-to-near order so both
                 // background and foreground survive, preserving painter order.
-                let stride = (tris.len() as f32 / 21845.0).max(1.0);
+                let stride = (tris.len() as f32 / 349525.0).max(1.0);
                 let verts: Vec<[f32; 5]> = tris.iter().enumerate()
                     .filter(|(i, _)| (*i as f32 % stride) < 1.0)
                     .map(|(_, t)| t)

@@ -186,7 +186,7 @@ pub fn draw_triangle_strip_vertices(verts: Vec<[f32; 5]>) -> bool {
     // draw before Present (usually a fullscreen/UI quad that filtered out).
     let all = b.frame.vertices.get_or_insert_with(Vec::new);
     all.extend_from_slice(&verts);
-    if all.len() > 65536 { all.truncate(65536); }
+    if all.len() > 1048576 { all.truncate(1048576); }
     let snapshot = all.clone();
     if let Some(t) = b.target.as_mut() {
         t.set_vertices(&b.device, &snapshot);

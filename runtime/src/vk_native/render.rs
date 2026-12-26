@@ -256,7 +256,7 @@ impl OffscreenTarget {
             [0.7, 0.7, 0.0, 1.0, 0.0],
             [-0.7, 0.7, 0.0, 0.0, 1.0],
         ];
-        let capacity = 65536u32;
+        let capacity = 1048576u32;
         let vbytes =
             unsafe { std::slice::from_raw_parts(verts.as_ptr() as *const u8, std::mem::size_of_val(&verts)) };
         let (vertex_buffer, vertex_memory) = create_host_buffer_sized(
