@@ -722,6 +722,37 @@ pub fn project_points(m: &[[f32; 4]; 4], pts: &[[f32; 3]]) -> (Vec<[f32; 3]>, f3
     (out, frac)
 }
 
+/// Clip an NDC triangle to x,y in [-1,1] (z interpolated).
+pub fn clip_ndc(tri: &[[f32; 3]]) -> Vec<[f32; 3]> {
+    let mut poly: Vec<[f32; 3]> = tri.to_vec();
+    for (axis, sign) in [(0usize, 1.0f32), (0, -1.0), (1, 1.0), (1, -1.0)] {
+        if poly.is_empty() { break; }
+        let mut out = Vec::with_capacity(poly.len() + 1);
+        for i in 0..poly.len() {
+            let cur = poly[i];
+            let prev = poly[(i + poly.len() - 1) % poly.len()];
+            let d_cur = sign * cur[axis] - 1.0;
+            let d_prev = sign * prev[axis] - 1.0;
+            if d_cur <= 0.0 {
+                if d_prev > 0.0 {
+                    let t = d_prev / (d_prev - d_cur);
+                    out.push([prev[0] + t * (cur[0] - prev[0]),
+                              prev[1] + t * (cur[1] - prev[1]),
+                              prev[2] + t * (cur[2] - prev[2])]);
+                }
+                out.push(cur);
+            } else if d_prev <= 0.0 {
+                let t = d_prev / (d_prev - d_cur);
+                out.push([prev[0] + t * (cur[0] - prev[0]),
+                          prev[1] + t * (cur[1] - prev[1]),
+                          prev[2] + t * (cur[2] - prev[2])]);
+            }
+        }
+        poly = out;
+    }
+    poly
+}
+
 /// Search constant-buffer bytes for the 4x4 that best projects `pts` into
 /// clip space. Returns (offset, col_major, fraction inside). The guest's
 /// real VS does this transform in DXBC we do not execute yet; finding the
@@ -1410,14 +1441,15 @@ fn make_draw_handler(slot: usize) -> u64 {
         let mut fv = frame_verts().lock().unwrap();
         let mut fed = 0usize;
         for tri in ndc.chunks_exact(3) {
-            // Drop degenerate/huge triangles: wrong-MVP draws and
-            // near-plane streaks otherwise cover the frame.
-            let area = ((tri[1][0] - tri[0][0]) * (tri[2][1] - tri[0][1])
-                - (tri[2][0] - tri[0][0]) * (tri[1][1] - tri[0][1])).abs() / 2.0;
-            if area <= 0.5 && tri.iter().all(|p| p.iter().all(|v| v.is_finite())
-                && p[0].abs() <= 1.02 && p[1].abs() <= 1.02
-                && (-0.2..=1.2).contains(&p[2])) {
-                for p in tri {
+            // Proper Sutherland-Hodgman clip to the viewport instead of
+            // dropping partially-offscreen triangles (which erased most
+            // of the scene) or keeping them whole (near-plane streaks).
+            if !tri.iter().all(|p| p.iter().all(|v| v.is_finite())
+                && (-0.2..=1.2).contains(&p[2])) { continue; }
+            let poly = clip_ndc(tri);
+            if poly.len() < 3 { continue; }
+            for i in 1..poly.len() - 1 {
+                for p in [poly[0], poly[i], poly[i + 1]] {
                     fv.push([p[0], -p[1], p[2], col[0], col[1], col[2]]);
                 }
                 fed += 3;
@@ -1972,6 +2004,14 @@ mod tests {
         // Out-of-clip positions are dropped, not clamped into fake geometry.
         let far = super::extract_positions(&vb, 12, 0, &[], 0, 0, 4);
         assert_eq!(far.len(), 4);
+    }
+
+    #[test]
+    fn clip_ndc_clips_partially_offscreen_tri() {
+        let poly = clip_ndc(&[[0.0, 0.0, 0.5], [3.0, 0.0, 0.5], [0.0, 0.5, 0.5]]);
+        assert!(poly.len() >= 3);
+        assert!(poly.iter().all(|p| p[0].abs() <= 1.0001 && p[1].abs() <= 1.0001));
+        assert!(clip_ndc(&[[2.0, 0.0, 0.5], [3.0, 0.0, 0.5], [2.5, 0.5, 0.5]]).is_empty());
     }
 
     #[test]
