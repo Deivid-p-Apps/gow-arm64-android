@@ -1734,7 +1734,7 @@ fn lua_gc_hook(c: &mut GowCpu, rva: u32) {
         }
         return;
     }
-    if !trace { return; }
+    if !trace && rva != 0x5a6120 { return; }
     if rva == 0x9f3280 || rva == 0x5a6ed0 {
         let l = if rva == 0x9f3280 { c.gpr.rcx } else { c.gpr.rdx };
         let (steps, step_calls) = {
@@ -1748,8 +1748,11 @@ fn lua_gc_hook(c: &mut GowCpu, rva: u32) {
                 if plausible_mem(a, 8) { unsafe { *(a as *const i64) } } else { 0 }
             };
             let g = rd(l + 0x18) as u64;
-            crate::glog!("[gow.gc] step L=0x{l:x} steps={steps} step_calls={step_calls} totalbytes={} gcdebt={}",
-                rd(g + 0x10), rd(g + 0x18));
+            let rb = |a: u64| -> u64 {
+                if plausible_mem(a, 1) { unsafe { *(a as *const u8) as u64 } } else { 0 }
+            };
+            crate::glog!("[gow.gc] step L=0x{l:x} steps={steps} step_calls={step_calls} totalbytes={} gcdebt={} gcstate={} gckind={} gcrunning={}",
+                rd(g + 0x10), rd(g + 0x18), rb(g + 0x55), rb(g + 0x56), rb(g + 0x57));
         }
         return;
     }
@@ -1765,8 +1768,50 @@ fn lua_gc_hook(c: &mut GowCpu, rva: u32) {
         e[3] += c.gpr.r8 as i64;
         (e[0], e[1], e[2], e[3])
     };
-    if calls % 200_000 == 0 {
-        crate::glog!("[gow.gc] alloc ud=0x{ud:x} calls={calls} net={net} gross_new={gross_new} gross_old={gross_old}");
+    // VM identity: L=[ud+0x58], heap=[ud+0x68], heap_size=[heap+0x10],
+    // name=[ud+0x38] (cstr in the OOM message). Engine creates VMs with
+    // gcrunning=0 (f_5a69f0) expecting manual GC; the budgeted wrappers
+    // f_5a6ed0/f_5a6fc0 have no callers in this build, so a VM whose
+    // manual GC is never scheduled fills its heap. GOW_LUA_GCRUNNING=1
+    // forces automatic GC on first alloc as a discriminating experiment.
+    let rd = |a: u64| -> u64 {
+        if plausible_mem(a, 8) { unsafe { *(a as *const u64) } } else { 0 }
+    };
+    let l = rd(ud + 0x58);
+    let g = rd(l + 0x18);
+    if calls == 1 {
+        let name_ptr = rd(ud + 0x38);
+        let mut name = String::new();
+        let mut p = name_ptr;
+        while plausible_mem(p, 1) && name.len() < 48 {
+            let b = unsafe { *(p as *const u8) };
+            if b == 0 { break; }
+            name.push(b as char);
+            p += 1;
+        }
+        let heap = rd(ud + 0x68);
+        let heap_size = if plausible_mem(heap + 0x10, 4) {
+            unsafe { *((heap + 0x10) as *const u32) }
+        } else { 0 };
+        let gcrunning = if plausible_mem(g + 0x57, 1) {
+            unsafe { *((g + 0x57) as *const u8) }
+        } else { 0 };
+        if trace {
+            crate::glog!("[gow.gc] vm ud=0x{ud:x} L=0x{l:x} name={name:?} heap=0x{heap:x} heap_size={heap_size} gcrunning={gcrunning}");
+        }
+        if std::env::var_os("GOW_LUA_GCRUNNING").is_some() && plausible_mem(g + 0x57, 1) {
+            unsafe { *((g + 0x57) as *mut u8) = 1; }
+            crate::glog!("[gow.gc] forced gcrunning=1 ud=0x{ud:x} L=0x{l:x} name={name:?} was={gcrunning}");
+        }
+    }
+    if trace && calls % 50_000 == 0 {
+        let total = if plausible_mem(g + 0x10, 8) {
+            unsafe { *((g + 0x10) as *const i64) }
+        } else { 0 };
+        let debt = if plausible_mem(g + 0x18, 8) {
+            unsafe { *((g + 0x18) as *const i64) }
+        } else { 0 };
+        crate::glog!("[gow.gc] alloc ud=0x{ud:x} L=0x{l:x} calls={calls} net={net} gross_new={gross_new} gross_old={gross_old} totalbytes={total} gcdebt={debt}");
     }
 }
 
