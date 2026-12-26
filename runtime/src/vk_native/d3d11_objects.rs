@@ -1055,10 +1055,12 @@ fn make_swapchain() -> u64 {
                     let zb = (b[0][2] + b[1][2] + b[2][2]) / 3.0;
                     zb.partial_cmp(&za).unwrap_or(std::cmp::Ordering::Equal)
                 });
-                // Cap keeps the NEAREST triangles (sorted far-to-near, so
-                // skip the far excess), preserving painter order.
-                let skip = tris.len().saturating_sub(21845);
-                let verts: Vec<[f32; 5]> = tris.iter().skip(skip)
+                // Cap samples evenly across the far-to-near order so both
+                // background and foreground survive, preserving painter order.
+                let stride = (tris.len() as f32 / 21845.0).max(1.0);
+                let verts: Vec<[f32; 5]> = tris.iter().enumerate()
+                    .filter(|(i, _)| (*i as f32 % stride) < 1.0)
+                    .map(|(_, t)| t)
                     .flat_map(|t| t.iter().map(|v| [v[0], v[1], v[3], v[4], v[5]]))
                     .collect();
                 if n % 60 == 0 {
@@ -1403,9 +1405,9 @@ fn make_draw_handler(slot: usize) -> u64 {
             // near-plane streaks otherwise cover the frame.
             let area = ((tri[1][0] - tri[0][0]) * (tri[2][1] - tri[0][1])
                 - (tri[2][0] - tri[0][0]) * (tri[1][1] - tri[0][1])).abs() / 2.0;
-            if area <= 0.25 && tri.iter().all(|p| p.iter().all(|v| v.is_finite())
+            if area <= 2.0 && tri.iter().all(|p| p.iter().all(|v| v.is_finite())
                 && p[0].abs() <= 1.5 && p[1].abs() <= 1.5
-                && (0.0..=1.0).contains(&p[2])) {
+                && (-0.2..=1.2).contains(&p[2])) {
                 for p in tri {
                     fv.push([p[0], -p[1], p[2], col[0], col[1], col[2]]);
                 }
