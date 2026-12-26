@@ -2008,10 +2008,10 @@ mod tests {
 
     #[test]
     fn clip_ndc_clips_partially_offscreen_tri() {
-        let poly = clip_ndc(&[[0.0, 0.0, 0.5], [3.0, 0.0, 0.5], [0.0, 0.5, 0.5]]);
+        let poly = super::clip_ndc(&[[0.0, 0.0, 0.5], [3.0, 0.0, 0.5], [0.0, 0.5, 0.5]]);
         assert!(poly.len() >= 3);
         assert!(poly.iter().all(|p| p[0].abs() <= 1.0001 && p[1].abs() <= 1.0001));
-        assert!(clip_ndc(&[[2.0, 0.0, 0.5], [3.0, 0.0, 0.5], [2.5, 0.5, 0.5]]).is_empty());
+        assert!(super::clip_ndc(&[[2.0, 0.0, 0.5], [3.0, 0.0, 0.5], [2.5, 0.5, 0.5]]).is_empty());
     }
 
     #[test]
