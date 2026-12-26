@@ -1055,9 +1055,12 @@ fn make_swapchain() -> u64 {
                     let zb = (b[0][2] + b[1][2] + b[2][2]) / 3.0;
                     zb.partial_cmp(&za).unwrap_or(std::cmp::Ordering::Equal)
                 });
-                let verts: Vec<[f32; 5]> = tris.iter()
+                // Cap keeps the NEAREST triangles (sorted far-to-near, so
+                // skip the far excess), preserving painter order.
+                let skip = tris.len().saturating_sub(21845);
+                let verts: Vec<[f32; 5]> = tris.iter().skip(skip)
                     .flat_map(|t| t.iter().map(|v| [v[0], v[1], v[3], v[4], v[5]]))
-                    .take(65535).collect();
+                    .collect();
                 if n % 60 == 0 {
                     crate::glog!("[gow.vk.native.d3d11] flush {} guest verts ({} tris accumulated)",
                         verts.len(), fv.len() / 3);
