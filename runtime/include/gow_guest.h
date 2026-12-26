@@ -214,5 +214,7 @@ static inline void gow_xmm_movsldup_2(GowCpu* cpu, int reg) { gow_xmm_movsldup(c
 #define gow_xmm_roundps(...)  GOW_PICK4(__VA_ARGS__, gow_xmm_roundps, gow_xmm_roundps_3)(__VA_ARGS__)
 #define gow_xmm_movshdup(...) GOW_PICK3(__VA_ARGS__, gow_xmm_movshdup, gow_xmm_movshdup_2)(__VA_ARGS__)
 #define gow_xmm_movsldup(...) GOW_PICK3(__VA_ARGS__, gow_xmm_movsldup, gow_xmm_movsldup_2)(__VA_ARGS__)
+static inline void gow_xmm_pabs_3(GowCpu* cpu, int dst, int src) { gow_xmm_pabs(cpu, dst, src, 4); }
+#define gow_xmm_pabs(...)     GOW_PICK4(__VA_ARGS__, gow_xmm_pabs, gow_xmm_pabs_3)(__VA_ARGS__)
 
 #endif
