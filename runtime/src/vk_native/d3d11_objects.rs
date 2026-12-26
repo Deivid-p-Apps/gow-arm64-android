@@ -1399,8 +1399,13 @@ fn make_draw_handler(slot: usize) -> u64 {
         let mut fv = frame_verts().lock().unwrap();
         let mut fed = 0usize;
         for tri in ndc.chunks_exact(3) {
-            if tri.iter().all(|p| p.iter().all(|v| v.is_finite())
-                && p[0].abs() <= 1.5 && p[1].abs() <= 1.5) {
+            // Drop degenerate/huge triangles: wrong-MVP draws and
+            // near-plane streaks otherwise cover the frame.
+            let area = ((tri[1][0] - tri[0][0]) * (tri[2][1] - tri[0][1])
+                - (tri[2][0] - tri[0][0]) * (tri[1][1] - tri[0][1])).abs() / 2.0;
+            if area <= 0.25 && tri.iter().all(|p| p.iter().all(|v| v.is_finite())
+                && p[0].abs() <= 1.5 && p[1].abs() <= 1.5
+                && (0.0..=1.0).contains(&p[2])) {
                 for p in tri {
                     fv.push([p[0], -p[1], p[2], col[0], col[1], col[2]]);
                 }
