@@ -40,7 +40,7 @@ jobs:
           echo "$EXPECTED_SHA256  shards.tar.gz" | sha256sum -c -
           echo "shard files in tar:"
           tar tzf shards.tar.gz | grep -c 'gow_shard_.*\.c$'
-          tar tzf shards.tar.gz | head
+          tar tzf shards.tar.gz | sed -n '1,10p'
       - name: Publish to shards-latest release
         run: |
           set -euo pipefail
