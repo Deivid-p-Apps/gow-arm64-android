@@ -1583,6 +1583,73 @@ fn make_d3d11_device() -> u64 {
 // ---------------------------------------------------------------------------
 
 
+
+fn cs_program_cache() -> &'static Mutex<std::collections::HashMap<u64,
+    Option<std::sync::Arc<crate::dxbc_compute::Program>>>> {
+    static M: OnceLock<Mutex<std::collections::HashMap<u64,
+        Option<std::sync::Arc<crate::dxbc_compute::Program>>>>> = OnceLock::new();
+    M.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
+fn uav_counters() -> &'static Mutex<std::collections::HashMap<u64, u32>> {
+    static M: OnceLock<Mutex<std::collections::HashMap<u64, u32>>> = OnceLock::new();
+    M.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
+
+/// Run one Dispatch/DispatchIndirect through the DXBC compute interpreter.
+unsafe fn exec_compute(c: &mut GowCpu, slot: usize, st: &CtxState) {
+    let prog = {
+        let mut cache = cs_program_cache().lock().unwrap();
+        cache.entry(st.cs).or_insert_with(|| {
+            let bc = shader_data().lock().unwrap().get(&st.cs).cloned()?;
+            match crate::dxbc_compute::decode(&bc) {
+                Ok(p) => Some(std::sync::Arc::new(p)),
+                Err(e) => {
+                    crate::glog!("[gow.cs] cs=0x{:x} not executed: {e}", st.cs);
+                    None
+                }
+            }
+        }).clone()
+    };
+    let Some(prog) = prog else { return };
+    let groups: [u32; 3] = if slot == 41 {
+        [arg(c, 1) as u32, arg(c, 2) as u32, arg(c, 3) as u32]
+    } else {
+        // DispatchIndirect(pBufferForArgs, AlignedByteOffsetForArgs)
+        let (res, off) = (arg(c, 1), arg(c, 2) as usize);
+        let vals = resource_data().lock().unwrap().get(&res)
+            .and_then(|d| parse_indirect_args(d, off));
+        match vals { Some(v) => [v[0], v[1], v[2]], None => return }
+    };
+    if groups.contains(&0) { return; }
+    let vr = view_resource().lock().unwrap().clone();
+    let resolve = |vs: &Vec<u64>| -> Vec<u64> {
+        vs.iter().map(|&v| vr.get(&v).copied().unwrap_or(v)).collect()
+    };
+    let bind = crate::dxbc_compute::Bindings {
+        srvs: resolve(&st.cs_srvs),
+        uavs: resolve(&st.cs_uavs),
+        cbs: st.cs_cbs.clone(),
+    };
+    static EXECUTED: AtomicU64 = AtomicU64::new(0);
+    let mut data = resource_data().lock().unwrap();
+    let mut counters = uav_counters().lock().unwrap();
+    match crate::dxbc_compute::dispatch(&prog, groups, &bind, &mut data, &mut counters) {
+        Ok((threads, steps)) => {
+            let n = EXECUTED.fetch_add(1, Ordering::Relaxed);
+            if n < 20 || n % 500 == 0 {
+                crate::glog!("[gow.cs] exec #{n} cs=0x{:x} groups={groups:?} threads={threads} steps={steps}",
+                    st.cs);
+            }
+        }
+        Err(e) => {
+            static FAILED: AtomicU64 = AtomicU64::new(0);
+            if FAILED.fetch_add(1, Ordering::Relaxed) < 20 {
+                crate::glog!("[gow.cs] cs=0x{:x} groups={groups:?} failed: {e}", st.cs);
+            }
+        }
+    }
+}
+
 /// Draw-family handler per context slot. Args differ per slot:
 /// 12 DrawIndexed(idxCount,startIdx,baseVtx) 13 Draw(vtxCount,startVtx)
 /// 20 DrawIndexedInstanced(idx,inst,startIdx,base,instStart)
@@ -1608,6 +1675,17 @@ fn make_draw_handler(slot: usize) -> u64 {
                 crate::glog!("[gow.vk.native.d3d11] Dispatch slot={slot} cs=0x{:x} groups=({},{},{}) srvs={:?} uavs={:?} cbs={:x?}",
                     st.cs, arg(c,1), arg(c,2), arg(c,3),
                     fmt(&st.cs_srvs), fmt(&st.cs_uavs), st.cs_cbs);
+            }
+            // Execute the guest compute shader on the CPU backing store:
+            // culling/transform dispatches write the instance buffer and
+            // indirect args the draws read. Unsupported shaders are
+            // rejected whole by the decoder (state untouched).
+            // GOW_CS_EXEC=0 disables.
+            if std::env::var("GOW_CS_EXEC").map(|v| v != "0").unwrap_or(true) {
+                let stc = ctx_state().lock().unwrap().clone();
+                if stc.cs != 0 {
+                    exec_compute(c, slot, &stc);
+                }
             }
             c.gpr.rax = S_OK; return;
         }

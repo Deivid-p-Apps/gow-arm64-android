@@ -15,6 +15,7 @@ pub mod sdl2win;
 pub mod fibers;
 pub mod adrenotools;
 pub mod dxbc;
+pub mod dxbc_compute;
 pub mod threads;
 pub mod vk;
 // Native Vulkan renderer, the alternative to DXVK (GOW_GFX_BACKEND=native).
