@@ -1114,7 +1114,7 @@ fn make_create_handler(slot: usize) -> u64 {
         if (7..=10).contains(&slot) {
             view_resource().lock().unwrap().insert(obj, arg(c, 1));
             static LOGGED: AtomicU64 = AtomicU64::new(0);
-            if LOGGED.fetch_add(1, Ordering::Relaxed) < 30 || num > 1 {
+            if LOGGED.fetch_add(1, Ordering::Relaxed) < 30 {
                 crate::glog!("[gow.vk.native.d3d11] CreateView slot={slot} view=0x{obj:x} res=0x{:x}", arg(c, 1));
             }
         }
@@ -1145,7 +1145,7 @@ fn make_create_handler(slot: usize) -> u64 {
                     resource_data().lock().unwrap().insert(obj, data);
                 }
                 static LOGGED: AtomicU64 = AtomicU64::new(0);
-                if LOGGED.fetch_add(1, Ordering::Relaxed) < 30 || num > 1 {
+                if LOGGED.fetch_add(1, Ordering::Relaxed) < 30 {
                     crate::glog!("[gow.vk.native.d3d11] CreateTexture2D 0x{obj:x} {w}x{h} fmt={fmt} initial=0x{:x}", arg(c, 2));
                 }
             }
