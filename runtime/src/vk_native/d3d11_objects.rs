@@ -1442,7 +1442,7 @@ fn make_draw_handler(slot: usize) -> u64 {
         if slot == 41 || slot == 42 {
             static DLOGGED: AtomicU64 = AtomicU64::new(0);
             let st = ctx_state().lock().unwrap();
-            if st.cs != 0 && DLOGGED.fetch_add(1, Ordering::Relaxed) < 400 {
+            if st.cs != 0 && DLOGGED.fetch_add(1, Ordering::Relaxed) % 500 == 0 {
                 let vr = view_resource().lock().unwrap();
                 let data = resource_data().lock().unwrap();
                 let fmt = |vs: &Vec<u64>| -> Vec<String> { vs.iter().enumerate()
@@ -2094,8 +2094,11 @@ fn make_d3d11_context() -> u64 {
         let c = &mut *cpu;
         let (start, num, pp) = (arg(c, 1) as usize, arg(c, 2) as usize, arg(c, 3));
         static LOGGED: AtomicU64 = AtomicU64::new(0);
-        if LOGGED.fetch_add(1, Ordering::Relaxed) < 10 {
-            crate::glog!("[gow.vk.native.d3d11] PSSetShaderResources start={start} num={num} pp=0x{pp:x}");
+        if LOGGED.fetch_add(1, Ordering::Relaxed) < 30 {
+            let first = if pp != 0 && num > 0
+                && crate::dispatch::plausible_mem(pp, 8) {
+                unsafe { *(pp as *const u64) } } else { 0 };
+            crate::glog!("[gow.vk.native.d3d11] PSSetShaderResources start={start} num={num} pp=0x{pp:x} first=0x{first:x}");
         }
         note_srvs(pp, num);
         if pp != 0 && num <= 128 && crate::dispatch::plausible_mem(pp, (num * 8) as u64) {
