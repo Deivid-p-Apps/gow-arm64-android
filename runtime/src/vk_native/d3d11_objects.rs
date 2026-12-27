@@ -2029,6 +2029,10 @@ fn make_d3d11_context() -> u64 {
         // VSSetShaderResources(this, StartSlot, NumViews, ppSRVs)
         let c = &mut *cpu;
         let (start, num, pp) = (arg(c, 1) as usize, arg(c, 2) as usize, arg(c, 3));
+        static LOGGED: AtomicU64 = AtomicU64::new(0);
+        if LOGGED.fetch_add(1, Ordering::Relaxed) < 20 {
+            crate::glog!("[gow.vk.native.d3d11] VSSetShaderResources start={start} num={num} pp=0x{pp:x}");
+        }
         if pp != 0 && num <= 128 && crate::dispatch::plausible_mem(pp, (num * 8) as u64) {
             let mut st = ctx_state().lock().unwrap();
             if st.vs_srvs.len() < start + num { st.vs_srvs.resize(start + num, 0); }
