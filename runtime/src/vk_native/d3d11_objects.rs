@@ -601,7 +601,7 @@ struct CtxState {
     topology: u32, layout: u64, vs: u64, ps: u64,
     rtvs: Vec<u64>, viewport: [f32; 6],
     ps_srvs: Vec<u64>, ps_cbs: Vec<u64>, vs_cbs: Vec<u64>, cs_uavs: Vec<u64>,
-    vs_srvs: Vec<u64>,
+    vs_srvs: Vec<u64>, cs: u64, cs_srvs: Vec<u64>, cs_cbs: Vec<u64>,
 }
 fn ctx_state() -> &'static Mutex<CtxState> {
     static M: OnceLock<Mutex<CtxState>> = OnceLock::new();
@@ -1439,7 +1439,23 @@ fn make_draw_handler(slot: usize) -> u64 {
         static DRAWS: AtomicU64 = AtomicU64::new(0);
         let n = DRAWS.fetch_add(1, Ordering::Relaxed);
         frame_stats().lock().unwrap().draws.entry(slot).and_modify(|v| *v += 1).or_insert(1);
-        if slot == 41 || slot == 42 { c.gpr.rax = S_OK; return; }
+        if slot == 41 || slot == 42 {
+            static DLOGGED: AtomicU64 = AtomicU64::new(0);
+            let st = ctx_state().lock().unwrap();
+            if st.cs != 0 && DLOGGED.fetch_add(1, Ordering::Relaxed) < 400 {
+                let vr = view_resource().lock().unwrap();
+                let data = resource_data().lock().unwrap();
+                let fmt = |vs: &Vec<u64>| -> Vec<String> { vs.iter().enumerate()
+                    .filter(|(_, &v)| v != 0)
+                    .map(|(i, &v)| { let r = vr.get(&v).copied().unwrap_or(v);
+                        format!("{i}=0x{r:x}/{}", data.get(&r).map(|b| b.len()).unwrap_or(0)) })
+                    .collect() };
+                crate::glog!("[gow.vk.native.d3d11] Dispatch slot={slot} cs=0x{:x} groups=({},{},{}) srvs={:?} uavs={:?} cbs={:x?}",
+                    st.cs, arg(c,1), arg(c,2), arg(c,3),
+                    fmt(&st.cs_srvs), fmt(&st.cs_uavs), st.cs_cbs);
+            }
+            c.gpr.rax = S_OK; return;
+        }
         let st = ctx_state().lock().unwrap().clone();
         if n % 1000 == 0 || frame_stats().lock().unwrap().draws.get(&slot).copied().unwrap_or(0) <= 20 {
             crate::glog!("[gow.vk.native.d3d11] Draw slot={slot} #{n} a1={} a2={} a3={} topo={} vb=0x{:x} stride={} ib=0x{:x} fmt={} vs=0x{:x} ps=0x{:x} rtvs={} vp={:?}",
@@ -2120,6 +2136,29 @@ fn make_d3d11_context() -> u64 {
             crate::glog!("[gow.vk.native.d3d11] {name} start={} num={}", arg(c,1), arg(c,2));
         }
         c.gpr.rax = S_OK; });
+    let set_cs = hostcall::register(|cpu| unsafe {
+        let c = &mut *cpu;
+        ctx_state().lock().unwrap().cs = arg(c, 1);
+        c.gpr.rax = S_OK; });
+    let set_cs_srv = hostcall::register(|cpu| unsafe {
+        let c = &mut *cpu;
+        let (start, num, pp) = (arg(c, 1) as usize, arg(c, 2) as usize, arg(c, 3));
+        note_srvs(pp, num);
+        if pp != 0 && num <= 128 && crate::dispatch::plausible_mem(pp, (num * 8) as u64) {
+            let mut st = ctx_state().lock().unwrap();
+            if st.cs_srvs.len() < start + num { st.cs_srvs.resize(start + num, 0); }
+            for i in 0..num { st.cs_srvs[start + i] = *((pp as *const u64).add(i)); }
+        }
+        c.gpr.rax = S_OK; });
+    let set_cs_cb = hostcall::register(|cpu| unsafe {
+        let c = &mut *cpu;
+        let (start, num, pp) = (arg(c, 1) as usize, arg(c, 2) as usize, arg(c, 3));
+        if pp != 0 && num <= 14 && crate::dispatch::plausible_mem(pp, (num * 8) as u64) {
+            let mut st = ctx_state().lock().unwrap();
+            if st.cs_cbs.len() < start + num { st.cs_cbs.resize(start + num, 0); }
+            for i in 0..num { st.cs_cbs[start + i] = *((pp as *const u64).add(i)); }
+        }
+        c.gpr.rax = S_OK; });
     let set_cs_uav = hostcall::register(|cpu| unsafe {
         // CSSetUnorderedAccessViews(this, StartSlot, Num, ppUAVs, pCounts)
         let c = &mut *cpu;
@@ -2178,8 +2217,8 @@ fn make_d3d11_context() -> u64 {
             (46, copy_sub), (47, copy_res), (48, update_sub), (49, ok()),
             (51, ok()), (52, ok()), (53, ok()), (54, ok()), (57, resolve),
             (59, ok()), (60, ok()), (61, ok()), (62, ok()), (63, ok()),
-            (64, ok()), (65, ok()), (66, ok()), (67, log_srv("CSSetShaderResources")), (68, set_cs_uav),
-            (69, ok()), (70, ok()), (71, ok()),
+            (64, ok()), (65, ok()), (66, ok()), (67, set_cs_srv), (68, set_cs_uav),
+            (69, set_cs), (70, ok()), (71, set_cs_cb),
             (109, ok()), // ClearState
             (110, ok()), // Flush
             (111, ok()), // GetType
