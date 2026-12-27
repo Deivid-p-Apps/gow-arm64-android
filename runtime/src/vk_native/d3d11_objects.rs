@@ -1635,8 +1635,8 @@ unsafe fn exec_compute(c: &mut GowCpu, slot: usize, st: &CtxState) {
         match vals { Some(v) => [v[0], v[1], v[2]], None => return }
     };
     if groups.contains(&0) { return; }
-    let vr = view_resource().lock().unwrap().clone();
     let resolve = |vs: &Vec<u64>| -> Vec<u64> {
+        let vr = view_resource().lock().unwrap();
         vs.iter().map(|&v| vr.get(&v).copied().unwrap_or(v)).collect()
     };
     let descs = resource_descs().lock().unwrap();
@@ -1649,11 +1649,19 @@ unsafe fn exec_compute(c: &mut GowCpu, slot: usize, st: &CtxState) {
         srvs: resolve(&st.cs_srvs),
         uavs: resolve(&st.cs_uavs),
         cbs: st.cs_cbs.clone(),
-        tex: texture_info().lock().unwrap().clone(),
+        tex: {
+            let ti = texture_info().lock().unwrap();
+            let srvs = resolve(&st.cs_srvs);
+            let uavs = resolve(&st.cs_uavs);
+            srvs.iter().chain(uavs.iter())
+                .filter_map(|id| ti.get(id).map(|v| (*id, *v))).collect()
+        },
         srv_fmt: view_fmt(&st.cs_srvs),
         uav_fmt: view_fmt(&st.cs_uavs),
-        cb_data: st.cs_cbs.iter().map(|id|
-            resource_data().lock().unwrap().get(id).cloned().unwrap_or_default()).collect(),
+        cb_data: {
+            let rd = resource_data().lock().unwrap();
+            st.cs_cbs.iter().map(|id| rd.get(id).cloned().unwrap_or_default()).collect()
+        },
     };
     static EXECUTED: AtomicU64 = AtomicU64::new(0);
     let mut data = resource_data().lock().unwrap();
