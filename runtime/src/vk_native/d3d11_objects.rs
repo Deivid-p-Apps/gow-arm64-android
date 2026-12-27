@@ -1595,6 +1595,12 @@ fn uav_counters() -> &'static Mutex<std::collections::HashMap<u64, u32>> {
     M.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
 }
 
+/// Set once the guest issues an indirect draw (the geometry burst).
+/// Buffer compute before that is loading-phase work whose results the
+/// diagnostic path never reads; executing it on CPU slows loading ~4x.
+static INDIRECT_SEEN: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 /// Run one Dispatch/DispatchIndirect through the DXBC compute interpreter.
 unsafe fn exec_compute(c: &mut GowCpu, slot: usize, st: &CtxState) {
     let prog = {
@@ -1622,7 +1628,8 @@ unsafe fn exec_compute(c: &mut GowCpu, slot: usize, st: &CtxState) {
     // GOW_CS_ALL=1. This keeps loading-phase post dispatches (230k
     // threads each) from stalling the guest.
     if std::env::var("GOW_CS_ALL").map(|v| v != "1").unwrap_or(true)
-        && prog.uav_buffer_slots.is_empty() {
+        && (prog.uav_buffer_slots.is_empty()
+            || !INDIRECT_SEEN.load(Ordering::Relaxed)) {
         return;
     }
     let groups: [u32; 3] = if slot == 41 {
@@ -1756,6 +1763,7 @@ fn make_draw_handler(slot: usize) -> u64 {
         let mut slot = slot;
         let mut indirect: Option<(usize, i64)> = None; // (instances, inst_start)
         if slot == 39 || slot == 40 {
+            INDIRECT_SEEN.store(true, Ordering::Relaxed);
             let (args_res, args_off) = (arg(c, 1), arg(c, 2) as usize);
             let vals: Option<[u32; 5]> = resource_data().lock().unwrap()
                 .get(&args_res).and_then(|d| parse_indirect_args(d, args_off));
