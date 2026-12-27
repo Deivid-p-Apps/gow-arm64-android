@@ -2010,11 +2010,32 @@ fn make_d3d11_context() -> u64 {
         }
         c.gpr.rax = S_OK; });
     let copy_sub = hostcall::register(|cpu| unsafe {
+        // CopySubresourceRegion(dst, dstSub, dstX, dstY, dstZ, src, srcSub, box)
         let c = &mut *cpu;
         static LOGGED: AtomicU64 = AtomicU64::new(0);
         if LOGGED.fetch_add(1, Ordering::Relaxed) < 20 {
             crate::glog!("[gow.vk.native.d3d11] CopySubresourceRegion dst=0x{:x} src=0x{:x} bb=0x{:x}",
                 arg(c,1), arg(c,6), state().lock().unwrap().backbuffer_obj);
+        }
+        let (dst, dst_x, src, pbox) =
+            (arg(c, 1), arg(c, 3) as usize, arg(c, 6), arg(c, 8));
+        let mut data = resource_data().lock().unwrap();
+        if let Some(src_data) = data.get(&src).cloned() {
+            if let Some(dst_data) = data.get_mut(&dst) {
+                let (mut lo, mut hi) = (0usize, src_data.len());
+                if pbox != 0 && crate::dispatch::plausible_mem(pbox, 24) {
+                    let b = pbox as *const u32;
+                    lo = (*b) as usize;
+                    hi = (*b.add(3)) as usize;
+                    if hi <= lo || hi > src_data.len() {
+                        lo = 0; hi = src_data.len();
+                    }
+                }
+                let n = (hi - lo).min(dst_data.len().saturating_sub(dst_x));
+                if n > 0 {
+                    dst_data[dst_x..dst_x + n].copy_from_slice(&src_data[lo..lo + n]);
+                }
+            }
         }
         c.gpr.rax = S_OK; });
     let resolve = hostcall::register(|cpu| unsafe {
