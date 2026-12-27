@@ -2514,6 +2514,20 @@ fn make_d3d11_context() -> u64 {
             let mut st = ctx_state().lock().unwrap();
             if st.cs_uavs.len() < start + num { st.cs_uavs.resize(start + num, 0); }
             for i in 0..num { st.cs_uavs[start + i] = *((pp as *const u64).add(i)); }
+            // pInitialCounts: -1 keeps the counter, anything else sets it.
+            let counts = arg(c, 4);
+            if counts != 0 && crate::dispatch::plausible_mem(counts, (num * 4) as u64) {
+                let vr = view_resource().lock().unwrap();
+                let mut ctr = uav_counters().lock().unwrap();
+                for i in 0..num {
+                    let v = *((counts as *const u32).add(i));
+                    if v != u32::MAX {
+                        let view = *((pp as *const u64).add(i));
+                        let res = vr.get(&view).copied().unwrap_or(view);
+                        ctr.insert(res, v);
+                    }
+                }
+            }
         }
         c.gpr.rax = S_OK; });
     let set_vs_cb = hostcall::register(|cpu| unsafe {
@@ -2561,7 +2575,26 @@ fn make_d3d11_context() -> u64 {
             (34, set_rt_uav), (35, ok()), (36, ok()),
             (37, ok()), (38, make_draw_handler(38)), (39, make_draw_handler(39)), (40, make_draw_handler(40)),
             (41, make_draw_handler(41)), (42, make_draw_handler(42)), (43, ok()),
-            (46, copy_sub), (47, copy_res), (48, update_sub), (49, ok()),
+            (46, copy_sub), (47, copy_res), (48, update_sub),
+            (49, hostcall::register(|cpu| unsafe {
+                // CopyStructureCount(this, pDstBuffer, DstAlignedByteOffset,
+                // pSrcView): writes the UAV's alloc/consume counter.
+                let c = &mut *cpu;
+                let (dst, off, src_view) = (arg(c, 1), arg(c, 2) as usize, arg(c, 3));
+                let res = view_resource().lock().unwrap()
+                    .get(&src_view).copied().unwrap_or(src_view);
+                let count = uav_counters().lock().unwrap()
+                    .get(&res).copied().unwrap_or(0);
+                static LOGGED: AtomicU64 = AtomicU64::new(0);
+                if LOGGED.fetch_add(1, Ordering::Relaxed) % 2000 == 0 {
+                    crate::glog!("[gow.vk.native.d3d11] CopyStructureCount dst=0x{dst:x}+{off} src_res=0x{res:x} count={count}");
+                }
+                if let Some(d) = resource_data().lock().unwrap().get_mut(&dst) {
+                    if off + 4 <= d.len() {
+                        d[off..off + 4].copy_from_slice(&count.to_le_bytes());
+                    }
+                }
+                c.gpr.rax = S_OK; })),
             (51, ok()), (52, ok()), (53, ok()), (54, ok()), (57, resolve),
             (59, log_srv("HSSetShaderResources")), (60, ok()), (61, ok()), (62, ok()), (63, log_srv("DSSetShaderResources")),
             (64, ok()), (65, ok()), (66, ok()), (67, set_cs_srv), (68, set_cs_uav),
