@@ -601,6 +601,7 @@ struct CtxState {
     topology: u32, layout: u64, vs: u64, ps: u64,
     rtvs: Vec<u64>, viewport: [f32; 6],
     ps_srvs: Vec<u64>, ps_cbs: Vec<u64>, vs_cbs: Vec<u64>, cs_uavs: Vec<u64>,
+    vs_srvs: Vec<u64>,
 }
 fn ctx_state() -> &'static Mutex<CtxState> {
     static M: OnceLock<Mutex<CtxState>> = OnceLock::new();
@@ -751,6 +752,165 @@ pub fn clip_ndc(tri: &[[f32; 3]]) -> Vec<[f32; 3]> {
         poly = out;
     }
     poly
+}
+
+/// Transform layout extracted from a vertex shader's DXBC: the final
+/// dp4 rows writing SV_Position live in cb[vp_slot] vectors vp_vec..+3.
+/// Most GoW VS first build world position from a structured buffer
+/// (ld_structured rows at byte offsets, element stride, instance index
+/// = SV_InstanceID + cb[inst_slot][inst_vec].x) after decompressing the
+/// input position with mad(v0, cb[decomp_slot][decomp_vec],
+/// cb[decomp_slot][decomp_vec+1]).
+#[derive(Clone, Copy, Debug)]
+pub struct VsTransform {
+    pub vp_slot: usize, pub vp_vec: usize,
+    pub world: Option<WorldLayout>,
+}
+#[derive(Clone, Copy, Debug)]
+pub struct WorldLayout {
+    pub t_slot: usize, pub stride: usize, pub offsets: [usize; 3],
+    pub inst_slot: usize, pub inst_vec: usize,
+    pub decomp_slot: usize, pub decomp_vec: usize,
+}
+
+fn dxbc_operand(toks: &[u32], mut i: usize) -> Option<(u32, Vec<i64>, usize)> {
+    let t = *toks.get(i)?; i += 1;
+    let ncomp = t & 3;
+    let typ = (t >> 12) & 0xff;
+    let idxdim = (t >> 20) & 3;
+    let mut idx = Vec::new();
+    for d in 0..idxdim {
+        let rep = (t >> (22 + 3 * d)) & 7;
+        match rep {
+            0 => { idx.push(*toks.get(i)? as i32 as i64); i += 1; }
+            1 => { idx.push(toks[i] as i64 | ((toks[i + 1] as i64) << 32)); i += 2; }
+            2 => { idx.push(-1); let (_, _, ni) = dxbc_operand(toks, i)?; i = ni; }
+            3 => { idx.push(toks[i] as i32 as i64); i += 1;
+                   let (_, _, ni) = dxbc_operand(toks, i)?; i = ni; }
+            4 => { i += 2; let (_, _, ni) = dxbc_operand(toks, i)?; i = ni; }
+            _ => return None,
+        }
+    }
+    if typ == 4 { i += [0, 1, 4, 4][ncomp as usize]; }
+    if typ == 5 { i += [0, 2, 8, 8][ncomp as usize]; }
+    Some((typ, idx, i))
+}
+
+pub fn vs_transform(dxbc: &[u8]) -> Option<VsTransform> {
+    if dxbc.len() < 32 || &dxbc[..4] != b"DXBC" { return None; }
+    let rd = |o: usize| u32::from_le_bytes(dxbc[o..o + 4].try_into().unwrap());
+    let nchunks = rd(28) as usize;
+    let mut shex: Option<&[u8]> = None;
+    for c in 0..nchunks {
+        let o = rd(32 + 4 * c) as usize;
+        if o + 8 > dxbc.len() { continue; }
+        let size = rd(o + 4) as usize;
+        if &dxbc[o..o + 4] == b"SHEX" || &dxbc[o..o + 4] == b"SHDR" {
+            shex = Some(&dxbc[o + 8..(o + 8 + size).min(dxbc.len())]);
+        }
+    }
+    let shex = shex?;
+    let toks: Vec<u32> = shex.chunks_exact(4)
+        .map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+    if toks.len() < 3 { return None; }
+    let length = (toks[1] as usize).min(toks.len());
+    // (opcode, operands[(type, indices)])
+    let mut instrs: Vec<(u32, Vec<(u32, Vec<i64>)>, Vec<u32>)> = Vec::new();
+    let mut i = 2usize;
+    while i < length {
+        let t = toks[i];
+        let op = t & 0x7ff;
+        let ln = ((t >> 24) & 0x7f) as usize;
+        if ln == 0 || i + ln > toks.len() { break; }
+        let body = &toks[i..i + ln];
+        let mut ops = Vec::new();
+        let mut j = 1usize;
+        if t >> 31 != 0 { // extended opcode tokens
+            while j < body.len() { let e = body[j]; j += 1; if e >> 31 == 0 { break; } }
+        }
+        while j < body.len() {
+            match dxbc_operand(body, j) {
+                Some((typ, idx, nj)) if nj > j => { ops.push((typ, idx)); j = nj; }
+                _ => break,
+            }
+        }
+        instrs.push((op, ops, body.to_vec()));
+        i += ln;
+    }
+    // SV_Position output register (dcl_output_siv, system value 1).
+    let mut pos_reg: Option<i64> = None;
+    for (op, ops, body) in &instrs {
+        if *op == 103 && body.last() == Some(&1) {
+            if let Some((2, idx)) = ops.first() { pos_reg = idx.first().copied(); }
+        }
+    }
+    let pos_reg = pos_reg?;
+    // First dp4 writing o<pos_reg>: cb rows + source temp.
+    let mut vp: Option<(usize, usize)> = None;
+    for (op, ops, _) in &instrs {
+        if *op == 17 && ops.len() >= 3
+            && ops[0].0 == 2 && ops[0].1.first() == Some(&pos_reg)
+            && ops[2].0 == 8 && ops[2].1.len() >= 2 {
+            vp = Some((ops[2].1[0] as usize, ops[2].1[1] as usize));
+            break;
+        }
+    }
+    let (vp_slot, vp_vec) = vp?;
+    // World layout: ld_structured (167) rows + dcl t stride (162) +
+    // iadd instance base (30) + mad decompress (50, src v0).
+    let mut strides: std::collections::HashMap<i64, usize> = Default::default();
+    for (op, ops, body) in &instrs {
+        if *op == 162 && ops.len() >= 1 && ops[0].0 == 7 {
+            if let (Some(&slot), Some(&stride)) = (ops[0].1.first(), body.last()) {
+                strides.insert(slot, stride as usize);
+            }
+        }
+    }
+    let mut loads: Vec<(usize, usize)> = Vec::new(); // (t_slot, byte offset)
+    for (op, ops, body) in &instrs {
+        if *op == 167 && ops.len() >= 4 && ops[3].0 == 7 {
+            // imm offset operand value sits before the t operand token;
+            // recover from raw body: [op][ext][dest][src idx][imm][t]
+            let imm = body.get(body.len().saturating_sub(3)).copied().unwrap_or(0);
+            if let Some(&slot) = ops[3].1.first() {
+                loads.push((slot as usize, imm as usize));
+            }
+        }
+    }
+    let mut inst: Option<(usize, usize)> = None;
+    for (op, ops, _) in &instrs {
+        if *op == 30 && ops.len() >= 3 && ops[2].0 == 8 && ops[2].1.len() >= 2 {
+            inst = Some((ops[2].1[0] as usize, ops[2].1[1] as usize));
+            break;
+        }
+    }
+    let mut decomp: Option<(usize, usize)> = None;
+    for (op, ops, _) in &instrs {
+        if *op == 50 && ops.len() >= 4 && ops[1].0 == 1
+            && ops[2].0 == 8 && ops[2].1.len() >= 2 {
+            decomp = Some((ops[2].1[0] as usize, ops[2].1[1] as usize));
+            break;
+        }
+    }
+    let world = match (loads.first(), inst, decomp) {
+        (Some(&(t_slot, _)), Some((inst_slot, inst_vec)),
+         Some((decomp_slot, decomp_vec))) if loads.len() >= 3 => {
+            let stride = strides.get(&(t_slot as i64)).copied().unwrap_or(0);
+            if stride == 0 { None } else {
+                Some(WorldLayout { t_slot, stride,
+                    offsets: [loads[0].1, loads[1].1, loads[2].1],
+                    inst_slot, inst_vec, decomp_slot, decomp_vec })
+            }
+        }
+        _ => None,
+    };
+    Some(VsTransform { vp_slot, vp_vec, world })
+}
+
+fn vs_transform_cache() -> &'static Mutex<std::collections::HashMap<u64, Option<VsTransform>>> {
+    static M: OnceLock<Mutex<std::collections::HashMap<u64, Option<VsTransform>>>> =
+        OnceLock::new();
+    M.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
 }
 
 /// Search constant-buffer bytes for the 4x4 that best projects `pts` into
@@ -1332,6 +1492,135 @@ fn make_draw_handler(slot: usize) -> u64 {
         let pts = extract_positions3(vb_data, st.stride, st.vb_offset,
             &indices, if indices.is_empty() { start } else { 0 }, base, count);
         if pts.len() < 3 { c.gpr.rax = S_OK; return; }
+        // Exact transform from the VS DXBC (cb rows for SV_Position,
+        // structured-buffer world rows per instance) when parseable;
+        // the MVP search below remains the fallback.
+        let instances = if slot == 20 || slot == 21 {
+            (arg(c, 2) as usize).clamp(1, 4096)
+        } else { 1 };
+        let inst_start = if slot == 20 { arg(c, 5) as i64 }
+            else if slot == 21 { arg(c, 4) as i64 } else { 0 };
+        let xform = {
+            let mut cache = vs_transform_cache().lock().unwrap();
+            *cache.entry(st.vs).or_insert_with(|| {
+                shader_data().lock().unwrap().get(&st.vs)
+                    .and_then(|bc| vs_transform(bc))
+            })
+        };
+        if let Some(xf) = xform {
+            let cb_vec = |slot_i: usize, vec_i: usize| -> Option<[f32; 4]> {
+                let cb = st.vs_cbs.get(slot_i).copied().unwrap_or(0);
+                let d = data.get(&cb)?;
+                let o = vec_i * 16;
+                if o + 16 > d.len() { return None; }
+                Some(std::array::from_fn(|k| f32::from_le_bytes(
+                    d[o + 4 * k..o + 4 * k + 4].try_into().unwrap())))
+            };
+            if let (Some(r0), Some(r1), Some(r2), Some(r3)) = (
+                cb_vec(xf.vp_slot, xf.vp_vec), cb_vec(xf.vp_slot, xf.vp_vec + 1),
+                cb_vec(xf.vp_slot, xf.vp_vec + 2), cb_vec(xf.vp_slot, xf.vp_vec + 3)) {
+                let vp_rows = [r0, r1, r2, r3];
+                // World rows per instance (identity when no world layout).
+                let mut world_rows: Vec<[[f32; 4]; 3]> = Vec::new();
+                let mut ok = true;
+                if let Some(w) = xf.world {
+                    let srv = st.vs_srvs.get(w.t_slot).copied().unwrap_or(0);
+                    let res = view_resource().lock().unwrap()
+                        .get(&srv).copied().unwrap_or(srv);
+                    let base_idx = cb_vec(w.inst_slot, w.inst_vec)
+                        .map(|v| v[0] as i64).unwrap_or(0);
+                    match data.get(&res) {
+                        Some(buf) => {
+                            for inst in 0..instances {
+                                let elem = (inst_start + inst as i64 + base_idx)
+                                    .max(0) as usize;
+                                let mut rows = [[0f32; 4]; 3];
+                                for (ri, off) in w.offsets.iter().enumerate() {
+                                    let o = elem * w.stride + off;
+                                    if o + 16 > buf.len() { ok = false; break; }
+                                    rows[ri] = std::array::from_fn(|k|
+                                        f32::from_le_bytes(buf[o + 4 * k..o + 4 * k + 4]
+                                            .try_into().unwrap()));
+                                }
+                                if !ok { break; }
+                                world_rows.push(rows);
+                            }
+                        }
+                        None => { ok = false; }
+                    }
+                    static LOGGED: AtomicU64 = AtomicU64::new(0);
+                    if LOGGED.fetch_add(1, Ordering::Relaxed) < 20 {
+                        crate::glog!("[gow.vk.native.d3d11] DXBC xform vs=0x{:x} vp=cb{}[{}] world t{} stride={} inst={} base={} ok={ok} rows0={:?}",
+                            st.vs, xf.vp_slot, xf.vp_vec, w.t_slot, w.stride,
+                            instances, base_idx, world_rows.first());
+                    }
+                }
+                if ok {
+                    let (scale, offset) = match xf.world {
+                        Some(w) => (cb_vec(w.decomp_slot, w.decomp_vec)
+                                        .unwrap_or([1.0, 1.0, 1.0, 0.0]),
+                                    cb_vec(w.decomp_slot, w.decomp_vec + 1)
+                                        .unwrap_or([0.0; 4])),
+                        None => ([1.0, 1.0, 1.0, 0.0], [0.0; 4]),
+                    };
+                    let h = (st.vs ^ st.ps).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+                    let col = [0.35 + ((h >> 16) & 0xff) as f32 / 400.0,
+                               0.35 + ((h >> 24) & 0xff) as f32 / 400.0,
+                               0.35 + ((h >> 32) & 0xff) as f32 / 400.0];
+                    let mut fv = frame_verts().lock().unwrap();
+                    let mut fed = 0usize;
+                    let n_inst = if world_rows.is_empty() { 1 } else { world_rows.len() };
+                    for inst in 0..n_inst {
+                        let rows = world_rows.get(inst).copied();
+                        let mut ndc: Vec<[f32; 3]> = Vec::with_capacity(pts.len());
+                        for p in &pts {
+                            let q = [p[0] * scale[0] + offset[0],
+                                     p[1] * scale[1] + offset[1],
+                                     p[2] * scale[2] + offset[2]];
+                            let wp = match rows {
+                                Some(r) => [
+                                    q[0] * r[0][0] + q[1] * r[0][1] + q[2] * r[0][2] + r[0][3],
+                                    q[0] * r[1][0] + q[1] * r[1][1] + q[2] * r[1][2] + r[1][3],
+                                    q[0] * r[2][0] + q[1] * r[2][1] + q[2] * r[2][2] + r[2][3]],
+                                None => q,
+                            };
+                            let p4 = [wp[0], wp[1], wp[2], 1.0];
+                            let clip: [f32; 4] = std::array::from_fn(|j|
+                                (0..4).map(|k| p4[k] * vp_rows[j][k]).sum());
+                            if clip[3] > 1.0e-6 {
+                                ndc.push([clip[0] / clip[3], clip[1] / clip[3],
+                                          clip[2] / clip[3]]);
+                            } else { ndc.push([f32::NAN; 3]); }
+                        }
+                        for tri in ndc.chunks_exact(3) {
+                            if !tri.iter().all(|p| p.iter().all(|v| v.is_finite())
+                                && (-0.2..=1.2).contains(&p[2])) { continue; }
+                            let poly = clip_ndc(tri);
+                            if poly.len() < 3 { continue; }
+                            let area: f32 = (1..poly.len() - 1).map(|i| {
+                                ((poly[i][0] - poly[0][0]) * (poly[i + 1][1] - poly[0][1])
+                                    - (poly[i + 1][0] - poly[0][0])
+                                        * (poly[i][1] - poly[0][1])).abs() / 2.0
+                            }).sum();
+                            if area > 0.1 { continue; }
+                            for i in 1..poly.len() - 1 {
+                                for p in [poly[0], poly[i], poly[i + 1]] {
+                                    fv.push([p[0], -p[1], p[2], col[0], col[1], col[2]]);
+                                }
+                                fed += 3;
+                            }
+                            if fv.len() >= 600_000 { break; }
+                        }
+                        if fv.len() >= 600_000 { break; }
+                    }
+                    if fed > 0 {
+                        frame_stats().lock().unwrap().verts_fed += fed as u64;
+                    }
+                    drop(fv);
+                    c.gpr.rax = S_OK; return;
+                }
+            }
+        }
         // Locate (or reuse) the MVP in the bound constant buffers.
         let cbs: Vec<(usize, u64)> = st.vs_cbs.iter().enumerate()
             .filter(|(_, &v)| v != 0).map(|(i, &v)| (i, v))
@@ -1735,6 +2024,16 @@ fn make_d3d11_context() -> u64 {
             for i in 0..num { st.ps_cbs[start + i] = *((pp as *const u64).add(i)); }
         }
         c.gpr.rax = S_OK; });
+    let set_vs_srv = hostcall::register(|cpu| unsafe {
+        // VSSetShaderResources(this, StartSlot, NumViews, ppSRVs)
+        let c = &mut *cpu;
+        let (start, num, pp) = (arg(c, 1) as usize, arg(c, 2) as usize, arg(c, 3));
+        if pp != 0 && num <= 128 && crate::dispatch::plausible_mem(pp, (num * 8) as u64) {
+            let mut st = ctx_state().lock().unwrap();
+            if st.vs_srvs.len() < start + num { st.vs_srvs.resize(start + num, 0); }
+            for i in 0..num { st.vs_srvs[start + i] = *((pp as *const u64).add(i)); }
+        }
+        c.gpr.rax = S_OK; });
     let log_srv = |name: &'static str| hostcall::register(move |cpu| unsafe {
         let c = &mut *cpu;
         static LOGGED: AtomicU64 = AtomicU64::new(0);
@@ -1785,7 +2084,7 @@ fn make_d3d11_context() -> u64 {
             (7, set_vs_cb), (8, set_ps_srv), (10, ok()), (16, set_ps_cb),
             (14, map),       // Map
             (15, ok()),      // Unmap
-            (22, ok()), (23, ok()), (25, log_srv("VSSetShaderResources")), (26, ok()), (31, log_srv("GSSetShaderResources")), (32, ok()),
+            (22, ok()), (23, ok()), (25, set_vs_srv), (26, ok()), (31, log_srv("GSSetShaderResources")), (32, ok()),
             (27, ok()), (28, ok()),
             (29, hostcall::register(|cpu| unsafe {
                 let c = &mut *cpu;
@@ -2019,6 +2318,42 @@ mod tests {
         assert!(poly.len() >= 3);
         assert!(poly.iter().all(|p| p[0].abs() <= 1.0001 && p[1].abs() <= 1.0001));
         assert!(super::clip_ndc(&[[2.0, 0.0, 0.5], [3.0, 0.0, 0.5], [2.5, 0.5, 0.5]]).is_empty());
+    }
+
+    #[test]
+    fn vs_transform_parses_gow_world_layout() {
+        // Tokens lifted from a real GoW VS: dcl t17 stride 0x68,
+        // dcl_output_siv o0 SV_Position, iadd r0.x, v7, cb1[1].x,
+        // ld_structured r1/r3/r4 offsets 0/0x10/0x20 t17,
+        // mad r0.xyz, v0, cb1[4], cb1[5], dp4 o0.x, r2, cb3[16].
+        let toks: &[u32] = &[
+            0x00010050, 0, // version, length patched below
+            0x40000a2, 0x107000, 0x11, 0x68,
+            0x4000067, 0x1020f2, 0x0, 0x1,
+            0x800001e, 0x100012, 0x0, 0x10100a, 0x7, 0x20801a, 0x1, 0x1,
+            0x8b0000a7, 0x80034302, 0x199983, 0x1000f2, 0x1, 0x10000a, 0x0, 0x4001, 0x0, 0x107e46, 0x11,
+            0x8b0000a7, 0x80034302, 0x199983, 0x1000f2, 0x3, 0x10000a, 0x0, 0x4001, 0x10, 0x107e46, 0x11,
+            0x8b0000a7, 0x80034302, 0x199983, 0x1000f2, 0x4, 0x10000a, 0x0, 0x4001, 0x20, 0x107e46, 0x11,
+            0xb000032, 0x1000e2, 0x0, 0x101906, 0x0, 0x208906, 0x1, 0x4, 0x208906, 0x1, 0x5,
+            0x8000011, 0x102012, 0x0, 0x100e46, 0x2, 0x208e46, 0x3, 0x10,
+        ];
+        let mut shex: Vec<u8> = toks.iter().flat_map(|t| t.to_le_bytes()).collect();
+        shex[4..8].copy_from_slice(&(toks.len() as u32).to_le_bytes());
+        let mut dxbc = Vec::new();
+        dxbc.extend_from_slice(b"DXBC");
+        dxbc.extend_from_slice(&[0u8; 20]);
+        dxbc.extend_from_slice(&(32 + 4 + 8 + shex.len() as u32).to_le_bytes());
+        dxbc.extend_from_slice(&1u32.to_le_bytes());
+        dxbc.extend_from_slice(&36u32.to_le_bytes());
+        dxbc.extend_from_slice(b"SHEX");
+        dxbc.extend_from_slice(&(shex.len() as u32).to_le_bytes());
+        dxbc.extend_from_slice(&shex);
+        let xf = super::vs_transform(&dxbc).expect("transform parsed");
+        assert_eq!((xf.vp_slot, xf.vp_vec), (3, 16));
+        let w = xf.world.expect("world layout");
+        assert_eq!((w.t_slot, w.stride, w.offsets), (17, 0x68, [0, 0x10, 0x20]));
+        assert_eq!((w.inst_slot, w.inst_vec), (1, 1));
+        assert_eq!((w.decomp_slot, w.decomp_vec), (1, 4));
     }
 
     #[test]
