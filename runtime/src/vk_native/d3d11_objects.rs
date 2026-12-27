@@ -1554,8 +1554,11 @@ fn make_draw_handler(slot: usize) -> u64 {
                         let vr = view_resource().lock().unwrap();
                         let hist = srv_history().lock().unwrap();
                         let mut found = 0u64;
-                        for &srv in hist.iter() {
-                            let r = vr.get(&srv).copied().unwrap_or(srv);
+                        let mut candidates: Vec<u64> = hist.iter()
+                            .map(|&srv| vr.get(&srv).copied().unwrap_or(srv))
+                            .collect();
+                        candidates.extend(data.keys().copied());
+                        for r in candidates {
                             let Some(buf) = data.get(&r) else { continue };
                             let elem = (inst_start + base_idx).max(0) as usize;
                             let mut good = buf.len() >= (elem + 1) * w.stride;
@@ -1600,7 +1603,7 @@ fn make_draw_handler(slot: usize) -> u64 {
                         crate::glog!("[gow.vk.native.d3d11] DXBC xform vs=0x{:x} vp=cb{}[{}] world t{} stride={} inst={} base={} ok={ok} srv=0x{srv:x} res=0x{res:x} buflen={:?} vs_srvs={:x?} rows0={:?}",
                             st.vs, xf.vp_slot, xf.vp_vec, w.t_slot, w.stride,
                             instances, base_idx, data.get(&res).map(|b| b.len()),
-                            st.ps_srvs, world_rows.first());
+                            srv_history().lock().unwrap().len(), world_rows.first());
                     }
                 }
                 if ok {
