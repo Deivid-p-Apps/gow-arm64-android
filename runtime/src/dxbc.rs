@@ -32,6 +32,11 @@ pub struct ResourceDesc {
     pub name: String,
     pub kind: u32,
     pub bind_point: u32,
+    pub bind_count: u32,
+    pub flags: u32,
+    pub return_type: u32,
+    pub dimension: u32,
+    pub num_samples: u32,
 }
 
 fn u32le(b: &[u8], o: usize) -> u32 {
@@ -47,58 +52,88 @@ pub fn parse(blob: &[u8]) -> Option<ShaderDesc> {
     if 32 + chunk_count * 4 > blob.len() {
         return None;
     }
+    let mut desc = ShaderDesc::default();
     for i in 0..chunk_count {
         let off = u32le(blob, 32 + i * 4) as usize;
         if off + 8 > blob.len() {
             continue;
         }
-        // Chunk fourcc is stored byte-reversed ("RDEF" -> "FEDR" on disk).
         let fourcc = &blob[off..off + 4];
-        if fourcc == b"RDEF" {
-            let size = u32le(blob, off + 4) as usize;
-            let chunk = &blob[off + 8..(off + 8 + size).min(blob.len())];
-            return Some(parse_rdef(chunk));
+        let size = u32le(blob, off + 4) as usize;
+        let chunk = &blob[off + 8..(off + 8 + size).min(blob.len())];
+        match fourcc {
+            b"RDEF" => {
+                let d = parse_rdef(chunk);
+                desc.version = d.version;
+                desc.bound_resources = d.bound_resources;
+            }
+            b"ISGN" | b"ISG1" => desc.input_parameters = parse_signature(chunk),
+            b"OSGN" | b"OSG1" | b"OSG5" => desc.output_parameters = parse_signature(chunk),
+            _ => {}
         }
     }
-    Some(ShaderDesc::default())
+    Some(desc)
 }
 
+fn cstr(d: &[u8], off: usize) -> String {
+    if off >= d.len() { return String::new(); }
+    let end = d[off..].iter().position(|&b| b == 0).map(|p| off + p).unwrap_or(d.len());
+    String::from_utf8_lossy(&d[off..end]).into_owned()
+}
+
+/// RDEF layout: header {cb_count, cb_offset, rb_count, rb_offset,
+/// version/program-type, flags, creator_offset}; resource binding desc
+/// is 32 bytes {name_off, type, return_type, dimension, num_samples,
+/// bind_point, bind_count, flags}. The old parser read cb_count at +28
+/// and walked made-up strides, so BoundResources came back empty/garbage
+/// and the guest never populated its SRV/UAV descriptor tables.
 fn parse_rdef(d: &[u8]) -> ShaderDesc {
     let mut desc = ShaderDesc::default();
     if d.len() < 28 {
         return desc;
     }
-    desc.version = u32le(d, 4);
-    let cb_count = u32le(d, 28) as usize;
-    // Skip constant buffers to reach bound resources and parameters.
-    let mut p = 32;
-    for _ in 0..cb_count {
-        if p + 24 > d.len() { break; }
-        let cb_size = u32le(d, p + 16) as usize;
-        let vars = u32le(d, p + 20) as usize;
-        // Constant buffer descriptor + its variable list.
-        p += 24;
-        for _ in 0..vars {
-            if p + 40 > d.len() { break; }
-            let var_size = u32le(d, p + 32) as usize;
-            p += 40;
-            let _ = var_size; // variable type/name offsets; not needed for layout
-        }
-        let _ = cb_size;
-    }
-    // Bound resources (only counts needed to advance; layout varies by version).
-    if p + 4 <= d.len() {
-        let br_count = u32le(d, p) as usize;
-        p += 4;
-        for _ in 0..br_count {
-            if p + 32 > d.len() { break; }
-            let kind = u32le(d, p + 24);
-            let bind = u32le(d, p + 28);
-            desc.bound_resources.push(ResourceDesc { name: String::new(), kind, bind_point: bind });
-            p += 32;
-        }
+    let rb_count = u32le(d, 8) as usize;
+    let rb_off = u32le(d, 12) as usize;
+    desc.version = u32le(d, 16);
+    for i in 0..rb_count.min(256) {
+        let p = rb_off + i * 32;
+        if p + 32 > d.len() { break; }
+        desc.bound_resources.push(ResourceDesc {
+            name: cstr(d, u32le(d, p) as usize),
+            kind: u32le(d, p + 4),
+            return_type: u32le(d, p + 8),
+            dimension: u32le(d, p + 12),
+            num_samples: u32le(d, p + 16),
+            bind_point: u32le(d, p + 20),
+            bind_count: u32le(d, p + 24),
+            flags: u32le(d, p + 28),
+        });
     }
     desc
+}
+
+/// ISGN/OSGN: {count, offset} then 24-byte elements {name_off,
+/// semantic_index, system_value, component_type, register, mask,
+/// read_write_mask, stream, min_precision}.
+fn parse_signature(d: &[u8]) -> Vec<ParamDesc> {
+    let mut out = Vec::new();
+    if d.len() < 8 { return out; }
+    let count = u32le(d, 0) as usize;
+    let base = u32le(d, 4) as usize;
+    for i in 0..count.min(64) {
+        let p = base + i * 24;
+        if p + 24 > d.len() { break; }
+        out.push(ParamDesc {
+            name: cstr(d, u32le(d, p) as usize),
+            semantic: cstr(d, u32le(d, p) as usize),
+            register: u32le(d, p + 16),
+            mask: d[p + 20],
+            rows: 1,
+            cols: 4,
+            kind: u32le(d, p + 12),
+        });
+    }
+    out
 }
 
 /// IID_ID3D11ShaderReflection, used to validate the requested interface.
@@ -157,11 +192,17 @@ pub fn make_object(desc: ShaderDesc) -> u64 {
             //   UINT BindCount; UINT Flags; D3D_RESOURCE_RETURN_TYPE ReturnType;
             //   D3D_SRV_DIMENSION Dimension; UINT NumSamples; }
             if out != 0 {
-                let name = r.name.as_bytes();
-                let np = name.as_ptr() as u64;
-                *(out as *mut u64) = np;
+                // Stable NUL-terminated name (leaked; reflection objects
+                // live for the process in practice).
+                let name = Box::leak(format!("{}\0", r.name).into_boxed_str());
+                *(out as *mut u64) = name.as_ptr() as u64;
                 *((out as *mut u8).add(8) as *mut u32) = r.kind;
                 *((out as *mut u8).add(12) as *mut u32) = r.bind_point;
+                *((out as *mut u8).add(16) as *mut u32) = r.bind_count.max(1);
+                *((out as *mut u8).add(20) as *mut u32) = r.flags;
+                *((out as *mut u8).add(24) as *mut u32) = r.return_type;
+                *((out as *mut u8).add(28) as *mut u32) = r.dimension;
+                *((out as *mut u8).add(32) as *mut u32) = r.num_samples;
             }
             c.gpr.rax = 0;
         } else {
@@ -179,11 +220,15 @@ pub fn make_object(desc: ShaderDesc) -> u64 {
         if out != 0 {
             let d = s4.lock().unwrap();
             std::ptr::write_bytes(out as *mut u8, 0, 56);
+            // D3D11_SHADER_DESC: Version@0, Creator@8, Flags@16,
+            // ConstantBuffers@20, BoundResources@24, InputParameters@28,
+            // OutputParameters@32, InstructionCount@36, ...
             *(out as *mut u32) = d.version;
-            *((out as *mut u8).add(16) as *mut u32) = 0;
-            *((out as *mut u8).add(20) as *mut u32) = d.bound_resources.len() as u32;
-            *((out as *mut u8).add(24) as *mut u32) = d.input_parameters.len() as u32;
-            *((out as *mut u8).add(28) as *mut u32) = d.output_parameters.len() as u32;
+            *((out as *mut u8).add(20) as *mut u32) =
+                d.bound_resources.iter().filter(|r| r.kind == 0).count() as u32;
+            *((out as *mut u8).add(24) as *mut u32) = d.bound_resources.len() as u32;
+            *((out as *mut u8).add(28) as *mut u32) = d.input_parameters.len() as u32;
+            *((out as *mut u8).add(32) as *mut u32) = d.output_parameters.len() as u32;
         }
         c.gpr.rax = 0;
     });
@@ -216,4 +261,41 @@ unsafe fn write_sig_desc(out: u64, p: &ParamDesc) {
     *((out as *mut u8).add(28) as *mut u32) = 0;
     *((out as *mut u8).add(36) as *mut u32) = p.rows.max(1);
     *((out as *mut u8).add(40) as *mut u32) = p.cols.max(1);
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn rdef_bound_resources_parse() {
+        // RDEF: cb_count=1 cb_off=28 rb_count=2 rb_off=60, bindings at 60/92,
+        // names at 124/132. Old parser read cb_count at +28 (the first
+        // binding's name offset) and returned garbage/empty bindings.
+        let mut rdef = vec![0u8; 160];
+        let put = |b: &mut [u8], o: usize, v: u32| b[o..o + 4].copy_from_slice(&v.to_le_bytes());
+        put(&mut rdef, 0, 1); put(&mut rdef, 4, 28);
+        put(&mut rdef, 8, 2); put(&mut rdef, 12, 60);
+        // binding 0: texture t2
+        put(&mut rdef, 60, 124); put(&mut rdef, 64, 2); put(&mut rdef, 80, 2); put(&mut rdef, 84, 1);
+        // binding 1: structured buffer t17 stride 104 in num_samples
+        put(&mut rdef, 92, 132); put(&mut rdef, 96, 7); put(&mut rdef, 108, 104);
+        put(&mut rdef, 112, 17); put(&mut rdef, 116, 1);
+        rdef[124..131].copy_from_slice(b"gTex\0\0\0");
+        rdef[132..140].copy_from_slice(b"gWorld\0\0");
+        let mut dxbc = Vec::new();
+        dxbc.extend_from_slice(b"DXBC");
+        dxbc.extend_from_slice(&[0u8; 20]);
+        dxbc.extend_from_slice(&(36 + 8 + rdef.len() as u32).to_le_bytes());
+        dxbc.extend_from_slice(&1u32.to_le_bytes());
+        dxbc.extend_from_slice(&36u32.to_le_bytes());
+        dxbc.extend_from_slice(b"RDEF");
+        dxbc.extend_from_slice(&(rdef.len() as u32).to_le_bytes());
+        dxbc.extend_from_slice(&rdef);
+        let d = super::parse(&dxbc).expect("parse");
+        assert_eq!(d.bound_resources.len(), 2);
+        assert_eq!(d.bound_resources[0].name, "gTex");
+        assert_eq!(d.bound_resources[0].bind_point, 2);
+        assert_eq!(d.bound_resources[1].name, "gWorld");
+        assert_eq!(d.bound_resources[1].bind_point, 17);
+        assert_eq!(d.bound_resources[1].num_samples, 104);
+    }
 }

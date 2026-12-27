@@ -1354,6 +1354,24 @@ fn make_swapchain() -> u64 {
             }
             crate::glog!("[gow.vk.native.d3d11] SRVSCAN frame {n} created={} hits_in_data={hits} first=0x{first:x}",
                 objs.len());
+            if first != 0 {
+                // Dump the table that actually holds SRV pointers: entries
+                // around the first hit, resolved to resource + backing size.
+                let vr = view_resource().lock().unwrap();
+                let data = resource_data().lock().unwrap();
+                let ti = texture_info().lock().unwrap();
+                let start = first.saturating_sub(64);
+                for i in 0..96u64 {
+                    let at = start + i * 8;
+                    if !crate::dispatch::plausible_mem(at, 8) { break; }
+                    let v = unsafe { *(at as *const u64) };
+                    if v != 0 && objs.contains(&v) {
+                        let r = vr.get(&v).copied().unwrap_or(0);
+                        crate::glog!("[gow.vk.native.d3d11] SRVTABLE +{} srv=0x{v:x} res=0x{r:x} buflen={:?} tex={:?}",
+                            (at as i64 - first as i64), data.get(&r).map(|b| b.len()), ti.get(&r));
+                    }
+                }
+            }
         }
         if !crate::vk_native::bridge::is_enabled() {
             c.gpr.rax = S_OK; // no native backend selected: keep the loop alive
