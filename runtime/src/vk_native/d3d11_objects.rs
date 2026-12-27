@@ -607,6 +607,21 @@ fn ctx_state() -> &'static Mutex<CtxState> {
     static M: OnceLock<Mutex<CtxState>> = OnceLock::new();
     M.get_or_init(|| Mutex::new(CtxState::default()))
 }
+/// Every SRV ever bound on any stage (the guest unbinds VS/PS SRVs
+/// before the geometry draws we inspect, so current state is empty).
+fn srv_history() -> &'static Mutex<Vec<u64>> {
+    static M: OnceLock<Mutex<Vec<u64>>> = OnceLock::new();
+    M.get_or_init(|| Mutex::new(Vec::new()))
+}
+fn note_srvs(pp: u64, num: usize) {
+    if pp == 0 || num > 128
+        || !crate::dispatch::plausible_mem(pp, (num * 8) as u64) { return; }
+    let mut hist = srv_history().lock().unwrap();
+    for i in 0..num {
+        let v = unsafe { *((pp as *const u64).add(i)) };
+        if v != 0 && !hist.contains(&v) { hist.push(v); }
+    }
+}
 /// View object -> underlying resource object (RTV/SRV/UAV/DSV creation).
 fn view_resource() -> &'static Mutex<std::collections::HashMap<u64, u64>> {
     static M: OnceLock<Mutex<std::collections::HashMap<u64, u64>>> = OnceLock::new();
@@ -1532,6 +1547,35 @@ fn make_draw_handler(slot: usize) -> u64 {
                         .get(&srv).copied().unwrap_or(srv);
                     let base_idx = cb_vec(w.inst_slot, w.inst_vec)
                         .map(|v| v[0] as i64).unwrap_or(0);
+                    // SRVs are unbound by draw time; scan every SRV ever
+                    // bound for a buffer whose element at base_idx holds
+                    // plausible world rows (finite, row norms ~1).
+                    let res = if data.contains_key(&res) { res } else {
+                        let vr = view_resource().lock().unwrap();
+                        let hist = srv_history().lock().unwrap();
+                        let mut found = 0u64;
+                        for &srv in hist.iter() {
+                            let r = vr.get(&srv).copied().unwrap_or(srv);
+                            let Some(buf) = data.get(&r) else { continue };
+                            let elem = (inst_start + base_idx).max(0) as usize;
+                            let mut good = buf.len() >= (elem + 1) * w.stride;
+                            if good {
+                                for off in w.offsets {
+                                    let o = elem * w.stride + off;
+                                    let row: [f32; 4] = std::array::from_fn(|k|
+                                        f32::from_le_bytes(buf[o + 4 * k..o + 4 * k + 4]
+                                            .try_into().unwrap()));
+                                    let norm = (row[0] * row[0] + row[1] * row[1]
+                                        + row[2] * row[2]).sqrt();
+                                    if !row.iter().all(|v| v.is_finite())
+                                        || !(0.1..=10.0).contains(&norm)
+                                        || row[3].abs() > 10000.0 { good = false; break; }
+                                }
+                            }
+                            if good { found = r; break; }
+                        }
+                        found
+                    };
                     match data.get(&res) {
                         Some(buf) => {
                             for inst in 0..instances {
@@ -2013,6 +2057,7 @@ fn make_d3d11_context() -> u64 {
         if LOGGED.fetch_add(1, Ordering::Relaxed) < 10 {
             crate::glog!("[gow.vk.native.d3d11] PSSetShaderResources start={start} num={num} pp=0x{pp:x}");
         }
+        note_srvs(pp, num);
         if pp != 0 && num <= 128 && crate::dispatch::plausible_mem(pp, (num * 8) as u64) {
             let mut st = ctx_state().lock().unwrap();
             if st.ps_srvs.len() < start + num { st.ps_srvs.resize(start + num, 0); }
@@ -2036,6 +2081,7 @@ fn make_d3d11_context() -> u64 {
         if LOGGED.fetch_add(1, Ordering::Relaxed) < 20 {
             crate::glog!("[gow.vk.native.d3d11] VSSetShaderResources start={start} num={num} pp=0x{pp:x}");
         }
+        note_srvs(pp, num);
         if pp != 0 && num <= 128 && crate::dispatch::plausible_mem(pp, (num * 8) as u64) {
             let mut st = ctx_state().lock().unwrap();
             if st.vs_srvs.len() < start + num { st.vs_srvs.resize(start + num, 0); }
@@ -2044,6 +2090,7 @@ fn make_d3d11_context() -> u64 {
         c.gpr.rax = S_OK; });
     let log_srv = |name: &'static str| hostcall::register(move |cpu| unsafe {
         let c = &mut *cpu;
+        note_srvs(arg(c, 3), arg(c, 2) as usize);
         static LOGGED: AtomicU64 = AtomicU64::new(0);
         if LOGGED.fetch_add(1, Ordering::Relaxed) < 20 {
             crate::glog!("[gow.vk.native.d3d11] {name} start={} num={}", arg(c,1), arg(c,2));
