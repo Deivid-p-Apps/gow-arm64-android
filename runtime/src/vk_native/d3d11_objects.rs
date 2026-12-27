@@ -1550,9 +1550,10 @@ fn make_draw_handler(slot: usize) -> u64 {
                     }
                     static LOGGED: AtomicU64 = AtomicU64::new(0);
                     if LOGGED.fetch_add(1, Ordering::Relaxed) < 20 {
-                        crate::glog!("[gow.vk.native.d3d11] DXBC xform vs=0x{:x} vp=cb{}[{}] world t{} stride={} inst={} base={} ok={ok} rows0={:?}",
+                        crate::glog!("[gow.vk.native.d3d11] DXBC xform vs=0x{:x} vp=cb{}[{}] world t{} stride={} inst={} base={} ok={ok} srv=0x{srv:x} res=0x{res:x} buflen={:?} vs_srvs={:x?} rows0={:?}",
                             st.vs, xf.vp_slot, xf.vp_vec, w.t_slot, w.stride,
-                            instances, base_idx, world_rows.first());
+                            instances, base_idx, data.get(&res).map(|b| b.len()),
+                            st.vs_srvs, world_rows.first());
                     }
                 }
                 if ok {
