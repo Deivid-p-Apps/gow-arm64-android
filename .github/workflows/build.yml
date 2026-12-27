@@ -7,6 +7,12 @@ on:
 permissions:
   contents: write
 
+# Serialize runs: parallel runs race uploading the same release assets
+# (gh release upload --clobber 404s when the other run replaces first).
+concurrency:
+  group: build
+  cancel-in-progress: false
+
 jobs:
   recompiler:
     name: Build recompiler + runtime (host)
