@@ -1690,6 +1690,7 @@ fn make_draw_handler(slot: usize) -> u64 {
             // indirect args the draws read. Unsupported shaders are
             // rejected whole by the decoder (state untouched).
             // GOW_CS_EXEC=0 disables.
+            drop(st);
             if std::env::var("GOW_CS_EXEC").map(|v| v != "0").unwrap_or(true) {
                 let stc = ctx_state().lock().unwrap().clone();
                 if stc.cs != 0 {
