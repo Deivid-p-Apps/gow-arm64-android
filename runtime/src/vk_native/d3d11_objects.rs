@@ -1617,6 +1617,14 @@ unsafe fn exec_compute(c: &mut GowCpu, slot: usize, st: &CtxState) {
         }).clone()
     };
     let Some(prog) = prog else { return };
+    // Only buffer-writing compute (culling/transform/indirect args) is
+    // worth CPU execution; typed-UAV post passes are skipped unless
+    // GOW_CS_ALL=1. This keeps loading-phase post dispatches (230k
+    // threads each) from stalling the guest.
+    if std::env::var("GOW_CS_ALL").map(|v| v != "1").unwrap_or(true)
+        && prog.uav_buffer_slots.is_empty() {
+        return;
+    }
     let groups: [u32; 3] = if slot == 41 {
         [arg(c, 1) as u32, arg(c, 2) as u32, arg(c, 3) as u32]
     } else {
