@@ -1638,6 +1638,8 @@ unsafe fn exec_compute(c: &mut GowCpu, slot: usize, st: &CtxState) {
         tex: texture_info().lock().unwrap().clone(),
         srv_fmt: view_fmt(&st.cs_srvs),
         uav_fmt: view_fmt(&st.cs_uavs),
+        cb_data: st.cs_cbs.iter().map(|id|
+            resource_data().lock().unwrap().get(id).cloned().unwrap_or_default()).collect(),
     };
     static EXECUTED: AtomicU64 = AtomicU64::new(0);
     let mut data = resource_data().lock().unwrap();
