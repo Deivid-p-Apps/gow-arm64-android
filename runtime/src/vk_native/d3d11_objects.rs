@@ -1602,7 +1602,13 @@ unsafe fn exec_compute(c: &mut GowCpu, slot: usize, st: &CtxState) {
         cache.entry(st.cs).or_insert_with(|| {
             let bc = shader_data().lock().unwrap().get(&st.cs).cloned()?;
             match crate::dxbc_compute::decode(&bc) {
-                Ok(p) => Some(std::sync::Arc::new(p)),
+                Ok(p) => {
+                    use std::collections::hash_map::DefaultHasher;
+                    use std::hash::{Hash, Hasher};
+                    let mut h = DefaultHasher::new(); bc.hash(&mut h);
+                    crate::glog!("[gow.cs] cs=0x{:x} hash={:016x} len={}", st.cs, h.finish(), bc.len());
+                    Some(std::sync::Arc::new(p))
+                }
                 Err(e) => {
                     crate::glog!("[gow.cs] cs=0x{:x} not executed: {e}", st.cs);
                     None
