@@ -613,6 +613,29 @@ fn srv_history() -> &'static Mutex<Vec<u64>> {
     static M: OnceLock<Mutex<Vec<u64>>> = OnceLock::new();
     M.get_or_init(|| Mutex::new(Vec::new()))
 }
+/// Bind diagnostic: every SRV/UAV array the guest has bound so far is
+/// all-zero (124k PS binds, pp = a static zero array), so log who binds,
+/// where the array lives, and whether any entry is nonzero. Nonzero
+/// binds always log (first 50/stage); zero binds sample 1/20000.
+fn log_bind(name: &str, caller_rva: u64, start: usize, num: usize, pp: u64) {
+    use std::sync::atomic::AtomicU64;
+    static NONZERO: AtomicU64 = AtomicU64::new(0);
+    static ZERO: AtomicU64 = AtomicU64::new(0);
+    let (mut nz, mut first_nz) = (0usize, 0u64);
+    if pp != 0 && num <= 128 && crate::dispatch::plausible_mem(pp, (num * 8) as u64) {
+        for i in 0..num {
+            let v = unsafe { *((pp as *const u64).add(i)) };
+            if v != 0 { nz += 1; if first_nz == 0 { first_nz = v; } }
+        }
+    }
+    if nz > 0 {
+        if NONZERO.fetch_add(1, Ordering::Relaxed) < 50 {
+            crate::glog!("[gow.vk.native.d3d11] BIND {name} start={start} num={num} pp=0x{pp:x} nonzero={nz} first=0x{first_nz:x} caller_rva=0x{caller_rva:x}");
+        }
+    } else if ZERO.fetch_add(1, Ordering::Relaxed) % 20000 == 0 {
+        crate::glog!("[gow.vk.native.d3d11] BIND0 {name} start={start} num={num} pp=0x{pp:x} caller_rva=0x{caller_rva:x}");
+    }
+}
 fn note_srvs(pp: u64, num: usize) {
     if pp == 0 || num > 128
         || !crate::dispatch::plausible_mem(pp, (num * 8) as u64) { return; }
@@ -1483,6 +1506,39 @@ fn make_draw_handler(slot: usize) -> u64 {
         // guest's own positions by the MVP found in its constant buffers
         // and accumulate flat-shaded triangles for Present. Fullscreen
         // draws (slot 13, count 3) keep the old backbuffer-only path.
+        // Indirect draws (39/40, ~566/frame at the burst) carry their
+        // counts in a GPU args buffer the guest/compute fills; reading
+        // arg(c,1) as a count discarded every one of them.
+        let mut slot = slot;
+        let mut indirect: Option<(usize, i64)> = None; // (instances, inst_start)
+        if slot == 39 || slot == 40 {
+            let (args_res, args_off) = (arg(c, 1), arg(c, 2) as usize);
+            let vals: Option<[u32; 5]> = resource_data().lock().unwrap()
+                .get(&args_res).and_then(|d| parse_indirect_args(d, args_off));
+            static LOGGED: AtomicU64 = AtomicU64::new(0);
+            if LOGGED.fetch_add(1, Ordering::Relaxed) % 2000 == 0 {
+                crate::glog!("[gow.vk.native.d3d11] Indirect slot={slot} args=0x{args_res:x}+{args_off} vals={vals:?} vp={:?}",
+                    st.viewport);
+            }
+            match vals {
+                Some(v) if slot == 39 => {
+                    indirect = Some(((v[1] as usize).clamp(1, 4096), v[4] as i64));
+                    slot = 20;
+                    // fallthrough with count/start/base from the args below
+                    let (count, start, base) = (v[0] as usize, v[2], v[3] as i32);
+                    if count < 3 || count > 1_000_000 { c.gpr.rax = S_OK; return; }
+                    return draw_geometry(c, slot, &st, count, start, base, indirect, n);
+                }
+                Some(v) => {
+                    indirect = Some(((v[1] as usize).clamp(1, 4096), v[3] as i64));
+                    slot = 21;
+                    let (count, start, base) = (v[0] as usize, v[2], 0);
+                    if count < 3 || count > 1_000_000 { c.gpr.rax = S_OK; return; }
+                    return draw_geometry(c, slot, &st, count, start, base, indirect, n);
+                }
+                None => { c.gpr.rax = S_OK; return; }
+            }
+        }
         let (count, start, base) = if slot == 20 {
             (arg(c,1) as usize, arg(c,3) as u32, arg(c,4) as i32)
         } else if slot == 12 {
@@ -1491,6 +1547,22 @@ fn make_draw_handler(slot: usize) -> u64 {
             (arg(c,1) as usize, arg(c,2) as u32, 0)
         };
         if count < 3 || count > 1_000_000 { c.gpr.rax = S_OK; return; }
+        draw_geometry(c, slot, &st, count, start, base, indirect, n)
+    })
+}
+
+/// D3D11_DRAW_INDEXED_INSTANCED_INDIRECT_ARGS / DRAW_INSTANCED_INDIRECT_ARGS
+/// (5 u32; the latter uses the first 4) at `off` in the args buffer.
+pub fn parse_indirect_args(data: &[u8], off: usize) -> Option<[u32; 5]> {
+    if off + 20 > data.len() { return None; }
+    Some(std::array::from_fn(|k| u32::from_le_bytes(
+        data[off + 4 * k..off + 4 * k + 4].try_into().unwrap())))
+}
+
+/// Shared geometry path for direct and indirect draws.
+unsafe fn draw_geometry(c: &mut GowCpu, slot: usize, st: &CtxState,
+    count: usize, start: u32, base: i32,
+    indirect: Option<(usize, i64)>, n: u64) {
         let data = resource_data().lock().unwrap();
         let Some(vb_data) = data.get(&st.vb) else { c.gpr.rax = S_OK; return; };
         let indices = if (slot == 12 || slot == 20) && st.ib != 0 {
@@ -1526,10 +1598,12 @@ fn make_draw_handler(slot: usize) -> u64 {
         // Exact transform from the VS DXBC (cb rows for SV_Position,
         // structured-buffer world rows per instance) when parseable;
         // the MVP search below remains the fallback.
-        let instances = if slot == 20 || slot == 21 {
-            (arg(c, 2) as usize).clamp(1, 4096)
-        } else { 1 };
-        let inst_start = if slot == 20 { arg(c, 5) as i64 }
+        let instances = if let Some((inst, _)) = indirect { inst }
+            else if slot == 20 || slot == 21 {
+                (arg(c, 2) as usize).clamp(1, 4096)
+            } else { 1 };
+        let inst_start = if let Some((_, s)) = indirect { s }
+            else if slot == 20 { arg(c, 5) as i64 }
             else if slot == 21 { arg(c, 4) as i64 } else { 0 };
         let xform = {
             let mut cache = vs_transform_cache().lock().unwrap();
@@ -1823,7 +1897,6 @@ fn make_draw_handler(slot: usize) -> u64 {
             frame_stats().lock().unwrap().verts_fed += fed as u64;
         }
         c.gpr.rax = S_OK;
-    })
 }
 
 fn make_d3d11_context() -> u64 {
@@ -2100,6 +2173,7 @@ fn make_d3d11_context() -> u64 {
                 unsafe { *(pp as *const u64) } } else { 0 };
             crate::glog!("[gow.vk.native.d3d11] PSSetShaderResources start={start} num={num} pp=0x{pp:x} first=0x{first:x}");
         }
+        log_bind("PS", c.rip.wrapping_sub(c.image_base), start, num, pp);
         note_srvs(pp, num);
         if pp != 0 && num <= 128 && crate::dispatch::plausible_mem(pp, (num * 8) as u64) {
             let mut st = ctx_state().lock().unwrap();
@@ -2124,6 +2198,7 @@ fn make_d3d11_context() -> u64 {
         if LOGGED.fetch_add(1, Ordering::Relaxed) < 20 {
             crate::glog!("[gow.vk.native.d3d11] VSSetShaderResources start={start} num={num} pp=0x{pp:x}");
         }
+        log_bind("VS", c.rip.wrapping_sub(c.image_base), start, num, pp);
         note_srvs(pp, num);
         if pp != 0 && num <= 128 && crate::dispatch::plausible_mem(pp, (num * 8) as u64) {
             let mut st = ctx_state().lock().unwrap();
@@ -2146,6 +2221,7 @@ fn make_d3d11_context() -> u64 {
     let set_cs_srv = hostcall::register(|cpu| unsafe {
         let c = &mut *cpu;
         let (start, num, pp) = (arg(c, 1) as usize, arg(c, 2) as usize, arg(c, 3));
+        log_bind("CS", c.rip.wrapping_sub(c.image_base), start, num, pp);
         note_srvs(pp, num);
         if pp != 0 && num <= 128 && crate::dispatch::plausible_mem(pp, (num * 8) as u64) {
             let mut st = ctx_state().lock().unwrap();
@@ -2166,6 +2242,7 @@ fn make_d3d11_context() -> u64 {
         // CSSetUnorderedAccessViews(this, StartSlot, Num, ppUAVs, pCounts)
         let c = &mut *cpu;
         let (start, num, pp) = (arg(c, 1) as usize, arg(c, 2) as usize, arg(c, 3));
+        log_bind("CSUAV", c.rip.wrapping_sub(c.image_base), start, num, pp);
         if pp != 0 && num <= 64 && crate::dispatch::plausible_mem(pp, (num * 8) as u64) {
             let mut st = ctx_state().lock().unwrap();
             if st.cs_uavs.len() < start + num { st.cs_uavs.resize(start + num, 0); }
@@ -2500,6 +2577,19 @@ mod tests {
         assert!((ndc[0][2] - 1.0).abs() < 1e-6);
         // No matrix in zeroed CB: honest None, not a fake identity.
         assert!(super::find_mvp(&vec![0u8; 256], &pts).is_none());
+    }
+
+    #[test]
+    fn indirect_args_parse_from_args_buffer() {
+        // Slot 39/40 draws (~566/frame at the burst) were discarded
+        // because arg(c,1) -- the args-buffer pointer -- was read as a
+        // vertex count. Counts live in the buffer at the given offset.
+        let mut buf = vec![0u8; 64];
+        for (k, v) in [36u32, 2, 6, 10, 3].iter().enumerate() {
+            buf[32 + 4 * k..36 + 4 * k].copy_from_slice(&v.to_le_bytes());
+        }
+        assert_eq!(super::parse_indirect_args(&buf, 32), Some([36, 2, 6, 10, 3]));
+        assert_eq!(super::parse_indirect_args(&buf, 60), None);
     }
 
     #[test]
