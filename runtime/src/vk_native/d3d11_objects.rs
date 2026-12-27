@@ -2219,7 +2219,7 @@ fn make_d3d11_context() -> u64 {
             (41, make_draw_handler(41)), (42, make_draw_handler(42)), (43, ok()),
             (46, copy_sub), (47, copy_res), (48, update_sub), (49, ok()),
             (51, ok()), (52, ok()), (53, ok()), (54, ok()), (57, resolve),
-            (59, ok()), (60, ok()), (61, ok()), (62, ok()), (63, ok()),
+            (59, log_srv("HSSetShaderResources")), (60, ok()), (61, ok()), (62, ok()), (63, log_srv("DSSetShaderResources")),
             (64, ok()), (65, ok()), (66, ok()), (67, set_cs_srv), (68, set_cs_uav),
             (69, set_cs), (70, ok()), (71, set_cs_cb),
             (109, ok()), // ClearState
