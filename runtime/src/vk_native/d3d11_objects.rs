@@ -1448,6 +1448,13 @@ fn make_draw_handler(slot: usize) -> u64 {
                 && (-0.2..=1.2).contains(&p[2])) { continue; }
             let poly = clip_ndc(tri);
             if poly.len() < 3 { continue; }
+            // Wrong-MVP draws produce screen-covering triangles; a real
+            // scene triangle rarely exceeds ~5% of the viewport area.
+            let area: f32 = (1..poly.len() - 1).map(|i| {
+                ((poly[i][0] - poly[0][0]) * (poly[i + 1][1] - poly[0][1])
+                    - (poly[i + 1][0] - poly[0][0]) * (poly[i][1] - poly[0][1])).abs() / 2.0
+            }).sum();
+            if area > 0.1 { continue; }
             for i in 1..poly.len() - 1 {
                 for p in [poly[0], poly[i], poly[i + 1]] {
                     fv.push([p[0], -p[1], p[2], col[0], col[1], col[2]]);
