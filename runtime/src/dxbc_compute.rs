@@ -54,6 +54,10 @@ pub struct Program {
     tgsm_sizes: HashMap<u32, usize>,
     icb: Vec<[u32; 4]>,
     indexable: HashMap<u32, usize>,
+    /// UAV slots declared structured/raw (buffer writes: culling,
+    /// instance transform, indirect args). Typed-UAV-only shaders are
+    /// post/lighting passes whose output the diagnostic path never reads.
+    pub uav_buffer_slots: std::collections::HashSet<u32>,
 }
 
 /// Operand layout per opcode: (operands, bare immediates).
@@ -187,7 +191,7 @@ pub fn decode(dxbc: &[u8]) -> Result<Program, String> {
     let mut prog = Program {
         instrs: Vec::new(), thread_group: [1, 1, 1], temps: 0,
         strides: HashMap::new(), tgsm_sizes: HashMap::new(),
-        icb: Vec::new(), indexable: HashMap::new(),
+        icb: Vec::new(), indexable: HashMap::new(), uav_buffer_slots: Default::default(),
     };
     let mut i = 2usize;
     while i < length {
@@ -239,7 +243,21 @@ pub fn decode(dxbc: &[u8]) -> Result<Program, String> {
             104 => prog.temps = imms[0] as usize,
             105 => { prog.indexable.insert(imms[0], imms[1] as usize); }
             155 => prog.thread_group = [imms[0].max(1), imms[1].max(1), imms[2].max(1)],
+            157 => {
+                if let Some(o) = ops.first() {
+                    if let Some(ix) = o.indices.first() {
+                        prog.uav_buffer_slots.insert(ix.imm as u32);
+                    }
+                }
+            }
             158 | 162 => {
+                if op == 158 {
+                    if let Some(o) = ops.first() {
+                        if let Some(ix) = o.indices.first() {
+                            prog.uav_buffer_slots.insert(ix.imm as u32);
+                        }
+                    }
+                }
                 if let Some(o) = ops.first() {
                     if let Some(ix) = o.indices.first() {
                         prog.strides.insert((o.reg, ix.imm as u32), imms[0] as usize);
