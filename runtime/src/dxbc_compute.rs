@@ -58,6 +58,8 @@ pub struct Program {
     /// instance transform, indirect args). Typed-UAV-only shaders are
     /// post/lighting passes whose output the diagnostic path never reads.
     pub uav_buffer_slots: std::collections::HashSet<u32>,
+    match_end: Vec<usize>,
+    else_at: Vec<usize>,
 }
 
 /// Operand layout per opcode: (operands, bare immediates).
@@ -192,6 +194,7 @@ pub fn decode(dxbc: &[u8]) -> Result<Program, String> {
         instrs: Vec::new(), thread_group: [1, 1, 1], temps: 0,
         strides: HashMap::new(), tgsm_sizes: HashMap::new(),
         icb: Vec::new(), indexable: HashMap::new(), uav_buffer_slots: Default::default(),
+        match_end: Vec::new(), else_at: Vec::new(),
     };
     let mut i = 2usize;
     while i < length {
@@ -284,6 +287,29 @@ pub fn decode(dxbc: &[u8]) -> Result<Program, String> {
         }
         prog.instrs.push(Instr { op, token: t, ops, imms });
         i += ln;
+    }
+    {
+        let n = prog.instrs.len();
+        prog.match_end = vec![usize::MAX; n];
+        prog.else_at = vec![usize::MAX; n];
+        let mut stack: Vec<usize> = Vec::new();
+        for (pc, ins) in prog.instrs.iter().enumerate() {
+            match ins.op {
+                31 | 48 | 76 => stack.push(pc),
+                18 => { if let Some(&s) = stack.last() { prog.else_at[s] = pc; } }
+                21 | 22 | 23 => {
+                    if let Some(s) = stack.pop() {
+                        prog.match_end[s] = pc;
+                        prog.match_end[pc] = s;
+                        if prog.else_at[s] != usize::MAX {
+                            let e = prog.else_at[s];
+                            prog.match_end[e] = pc;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
     }
     Ok(prog)
 }
@@ -478,25 +504,7 @@ pub fn dispatch(prog: &Program, groups: [u32; 3], bind: &Bindings,
     if total > 4_000_000 {
         return Err(format!("dispatch too large: {total} threads"));
     }
-    // Matching block ends for structured control flow.
-    let n = prog.instrs.len();
-    let mut match_end = vec![usize::MAX; n];
-    let mut else_at = vec![usize::MAX; n];
-    let mut stack: Vec<usize> = Vec::new();
-    for (pc, ins) in prog.instrs.iter().enumerate() {
-        match ins.op {
-            31 | 48 | 76 => stack.push(pc),
-            18 => { if let Some(&s) = stack.last() { else_at[s] = pc; } }
-            21 | 22 | 23 => {
-                if let Some(s) = stack.pop() {
-                    match_end[s] = pc;
-                    match_end[pc] = s;
-                    if else_at[s] != usize::MAX { match_end[else_at[s]] = pc; }
-                }
-            }
-            _ => {}
-        }
-    }
+    let (match_end, else_at) = (&prog.match_end, &prog.else_at);
     let mut steps_total = 0u64;
     for gz in 0..groups[2] { for gy in 0..groups[1] { for gx in 0..groups[0] {
         let mut tgsm: HashMap<u32, Vec<u8>> = prog.tgsm_sizes.iter()
@@ -516,7 +524,7 @@ pub fn dispatch(prog: &Program, groups: [u32; 3], bind: &Bindings,
                 local: [lx, ly, lz],
             };
             let r = run_thread(&mut th, bind, data, counters,
-                               &mut tgsm, &match_end, &else_at);
+                               &mut tgsm, match_end, else_at);
             temps_buf = th.temps;
             indexable_buf = th.indexable;
             steps_total += r?;
