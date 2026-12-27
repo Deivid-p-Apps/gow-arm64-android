@@ -103,9 +103,9 @@ fn supported(op: u32) -> bool {
     matches!(op,
         0|1|2|3|6|7|8|10|14|15|16|17|18|21|22|23|24|25|26|27|28|29|30|
         31|32|33|34|35|36|37|38|39|40|41|42|43|47|48|49|50|51|52|53|54|
-        45|46|55|56|57|58|59|60|61|62|71|72|63|64|65|66|67|68|75|76|77|78|79|80|81|
+        55|56|57|58|59|60|61|62|63|64|65|66|67|68|75|76|77|78|79|80|81|
         82|83|84|85|86|87|88|89|90|95|96|97|98|99|100|101|102|103|104|
-        105|106|109|121|127|129|130|131|132|133|134|135|136|137|138|139|140|141|
+        105|106|121|129|130|131|132|133|134|135|136|137|138|139|140|141|
         142|155|156|157|158|159|160|161|162|163|164|165|166|167|168|169|
         170|171|172|173|174|175|176|177|178|179|180|181|182|183|184|185|
         186|187|188|189|190)
@@ -271,11 +271,6 @@ pub struct Bindings {
     pub srvs: Vec<u64>,
     pub uavs: Vec<u64>,
     pub cbs: Vec<u64>,
-    /// resource id -> (width, height, dxgi format) for textures.
-    pub tex: HashMap<u64, (u32, u32, u32)>,
-    /// DXGI format per SRV slot (view desc), 0 = unknown.
-    pub srv_fmt: Vec<u32>,
-    pub uav_fmt: Vec<u32>,
 }
 
 fn read_u32(data: &[u8], off: usize) -> u32 {
@@ -737,11 +732,6 @@ fn run_thread(th: &mut Thread, bind: &Bindings,
                 pc = atomic(th, ins, bind, data, counters, tgsm)?;
                 pc += 1;
             }
-            45 | 46 | 71 | 72 | 109 | 127 => {
-                let val = texture_op(th, ins, bind, data);
-                dst_write!(0, val);
-                pc += 1;
-            }
             61 | 121 => { // resinfo / bufinfo: element count in x
                 let res = ins.ops[ins.ops.len() - 1].clone();
                 let id = resource_id(&res, bind);
@@ -842,119 +832,6 @@ fn run_thread(th: &mut Thread, bind: &Bindings,
         }
     }
     Ok(steps)
-}
-
-
-/// Decode one texel/element at byte offset per DXGI format.
-/// Float/unorm formats return f32 bits; uint/sint return raw ints.
-fn decode_texel(data: &[u8], off: usize, fmt: u32) -> [u32; 4] {
-    let u16at = |o: usize| -> u16 {
-        if o + 2 <= data.len() { u16::from_le_bytes(data[o..o+2].try_into().unwrap()) } else { 0 }
-    };
-    match fmt {
-        2 | 3 | 4 => std::array::from_fn(|k| read_u32(data, off + k * 4)),
-        6 | 7 | 8 | 9 => [read_u32(data, off), read_u32(data, off + 4),
-                          read_u32(data, off + 8), 0x3f800000],
-        10 => std::array::from_fn(|k| b(f16_to_f32(u16at(off + k * 2)))),
-        11 | 12 | 13 => std::array::from_fn(|k| u16at(off + k * 2) as u32),
-        16 | 17 | 18 | 19 => [b(f16_to_f32(u16at(off))), b(f16_to_f32(u16at(off + 2))),
-                               0, 0x3f800000],
-        24 => { let v = read_u32(data, off);
-                [b((v & 0x3ff) as f32 / 1023.0), b((v >> 10 & 0x3ff) as f32 / 1023.0),
-                 b((v >> 20 & 0x3ff) as f32 / 1023.0), b((v >> 30) as f32 / 3.0)] }
-        26 => { let v = read_u32(data, off);
-                let f11 = |x: u32| -> f32 {
-                    let e = (x >> 6) & 0x1f; let m = x & 0x3f;
-                    if e == 0 { m as f32 * 2f32.powi(-20) }
-                    else if e == 31 { if m == 0 { f32::INFINITY } else { f32::NAN } }
-                    else { (1.0 + m as f32 / 64.0) * 2f32.powi(e as i32 - 15) }
-                };
-                let f10 = |x: u32| -> f32 {
-                    let e = (x >> 5) & 0x1f; let m = x & 0x1f;
-                    if e == 0 { m as f32 * 2f32.powi(-19) }
-                    else if e == 31 { if m == 0 { f32::INFINITY } else { f32::NAN } }
-                    else { (1.0 + m as f32 / 32.0) * 2f32.powi(e as i32 - 15) }
-                };
-                [b(f11(v & 0x7ff)), b(f11(v >> 11 & 0x7ff)), b(f10(v >> 22 & 0x3ff)),
-                 0x3f800000] }
-        28 | 29 | 87 | 88 | 91 | 93 => {
-            let v = read_u32(data, off);
-            std::array::from_fn(|k| b((v >> (8 * k) & 0xff) as f32 / 255.0))
-        }
-        30 | 32 => { let v = read_u32(data, off);
-                     std::array::from_fn(|k| v >> (8 * k) & 0xff) }
-        41 | 42 | 43 | 44 => [read_u32(data, off), 0, 0, 0x3f800000],
-        54 => [b(f16_to_f32(u16at(off))), 0, 0, 0x3f800000],
-        56 => [b(u16at(off) as f32 / 65535.0), 0, 0, 0x3f800000],
-        61 => [b(data.get(off).copied().unwrap_or(0) as f32 / 255.0), 0, 0, 0x3f800000],
-        62 | 64 => [data.get(off).copied().unwrap_or(0) as u32, 0, 0, 1],
-        _ => std::array::from_fn(|k| read_u32(data, off + k * 4)),
-    }
-}
-
-fn fmt_bpp(fmt: u32) -> usize {
-    match fmt {
-        1 | 2 | 3 | 4 => 16,
-        6 | 7 | 8 | 9 | 10 | 11 | 12 | 13 => 8,
-        16 | 17 | 18 | 19 | 24 | 25 | 26 | 28 | 29 | 30 | 31 | 32
-        | 41 | 42 | 43 | 44 | 87 | 88 | 91 | 93 => 4,
-        54 | 56 => 2,
-        61 | 62 | 64 => 1,
-        _ => 16,
-    }
-}
-
-/// ld / ld_ms / sample_l / sample_clz / gather4 / gather4_po against the
-/// CPU backing store (nearest texel; mip 0 — backing holds base level).
-fn texture_op(th: &Thread, ins: &Instr, bind: &Bindings,
-              data: &HashMap<u64, Vec<u8>>) -> [u32; 4] {
-    let op = ins.op;
-    // resource operand position: ld 2, sample 2, gather4 2, gather4_po 3
-    let res_i = if op == 127 { 3 } else { 2 };
-    let res = &ins.ops[res_i];
-    let slot = res.indices.first().map(|x| x.imm).unwrap_or(0) as usize;
-    let id = resource_id(res, bind);
-    let Some(buf) = data.get(&id) else { return [0; 4] };
-    let view_fmt = bind.srv_fmt.get(slot).copied().unwrap_or(0);
-    let (w, h, tex_fmt) = bind.tex.get(&id).copied().unwrap_or((0, 0, 0));
-    let fmt = if view_fmt != 0 { view_fmt } else { tex_fmt };
-    let bpp = fmt_bpp(fmt);
-    let coord = th.read(&ins.ops[1], data, bind);
-    let texel = |x: i64, y: i64| -> [u32; 4] {
-        if w > 0 && h > 0 {
-            let cx = x.clamp(0, w as i64 - 1) as usize;
-            let cy = y.clamp(0, h as i64 - 1) as usize;
-            decode_texel(buf, (cy * w as usize + cx) * bpp, fmt)
-        } else {
-            decode_texel(buf, (x.max(0) as usize) * bpp, fmt)
-        }
-    };
-    match op {
-        45 | 46 => texel(coord[0] as i32 as i64, coord[1] as i32 as i64),
-        71 => { // sample_c_lz: compare ref (operand 4) against depth texel
-            let u = f(coord[0]); let v = f(coord[1]);
-            let t = texel((u * w.max(1) as f32) as i64, (v * h.max(1) as f32) as i64);
-            let refv = th.read(&ins.ops[4], data, bind)[0];
-            [b(if f(refv) <= f(t[0]) { 1.0 } else { 0.0 }), 0, 0, 0]
-        }
-        72 => {
-            let u = f(coord[0]); let v = f(coord[1]);
-            texel((u * w.max(1) as f32) as i64, (v * h.max(1) as f32) as i64)
-        }
-        109 | 127 => { // gather4: red of 2x2 footprint (w,z,y,x order)
-            let u = f(coord[0]); let v = f(coord[1]);
-            let (mut bx, mut by) = ((u * w.max(1) as f32 - 0.5).floor() as i64,
-                                    (v * h.max(1) as f32 - 0.5).floor() as i64);
-            if op == 127 {
-                let off = th.read(&ins.ops[2], data, bind);
-                bx += off[0] as i32 as i64;
-                by += off[1] as i32 as i64;
-            }
-            [texel(bx, by + 1)[0], texel(bx + 1, by + 1)[0],
-             texel(bx + 1, by)[0], texel(bx, by)[0]]
-        }
-        _ => [0; 4],
-    }
 }
 
 fn atomic(th: &mut Thread, ins: &Instr, bind: &Bindings,
@@ -1079,7 +956,7 @@ mod tests {
         let prog = decode(&dxbc(toks)).expect("decode");
         let mut data: HashMap<u64, Vec<u8>> = HashMap::new();
         data.insert(7, vec![0u8; 64]);
-        let bind = Bindings { srvs: vec![], uavs: vec![7], cbs: vec![], tex: HashMap::new(), srv_fmt: vec![], uav_fmt: vec![] };
+        let bind = Bindings { srvs: vec![], uavs: vec![7], cbs: vec![] };
         let mut counters = HashMap::new();
         let (threads, _) = dispatch(&prog, [1, 1, 1], &bind, &mut data, &mut counters)
             .expect("dispatch");
