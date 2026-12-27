@@ -276,6 +276,8 @@ pub struct Bindings {
     /// DXGI format per SRV slot (view desc), 0 = unknown.
     pub srv_fmt: Vec<u32>,
     pub uav_fmt: Vec<u32>,
+    /// Cloned CB bytes per slot (hot path: no map lookup per read).
+    pub cb_data: Vec<Vec<u8>>,
 }
 
 fn read_u32(data: &[u8], off: usize) -> u32 {
@@ -325,11 +327,17 @@ impl Thread<'_> {
             8 => {
                 let slot = o.indices.first().map(|x| self.index(x, data, bind)).unwrap_or(0);
                 let vec = o.indices.get(1).map(|x| self.index(x, data, bind)).unwrap_or(0);
-                let id = bind.cbs.get(slot as usize).copied().unwrap_or(0);
-                match data.get(&id) {
-                    Some(d) => std::array::from_fn(|k|
+                match bind.cb_data.get(slot as usize) {
+                    Some(d) if !d.is_empty() => std::array::from_fn(|k|
                         read_u32(d, (vec as usize) * 16 + k * 4)),
-                    None => [0; 4],
+                    _ => {
+                        let id = bind.cbs.get(slot as usize).copied().unwrap_or(0);
+                        match data.get(&id) {
+                            Some(d) => std::array::from_fn(|k|
+                                read_u32(d, (vec as usize) * 16 + k * 4)),
+                            None => [0; 4],
+                        }
+                    }
                 }
             }
             9 => {
@@ -471,18 +479,25 @@ pub fn dispatch(prog: &Program, groups: [u32; 3], bind: &Bindings,
     for gz in 0..groups[2] { for gy in 0..groups[1] { for gx in 0..groups[0] {
         let mut tgsm: HashMap<u32, Vec<u8>> = prog.tgsm_sizes.iter()
             .map(|(&k, &sz)| (k, vec![0u8; sz])).collect();
+        let mut temps_buf = vec![[0u32; 4]; prog.temps.max(1)];
+        let mut indexable_buf: HashMap<u32, Vec<[u32; 4]>> = prog.indexable.iter()
+            .map(|(&k, &len)| (k, vec![[0; 4]; len])).collect();
         for lz in 0..tg[2] { for ly in 0..tg[1] { for lx in 0..tg[0] {
+            for t in temps_buf.iter_mut() { *t = [0; 4]; }
+            for v in indexable_buf.values_mut() { for t in v.iter_mut() { *t = [0; 4]; } }
             let mut th = Thread {
                 prog,
-                temps: vec![[0; 4]; prog.temps.max(1)],
-                indexable: prog.indexable.iter()
-                    .map(|(&k, &len)| (k, vec![[0; 4]; len])).collect(),
+                temps: std::mem::take(&mut temps_buf),
+                indexable: std::mem::take(&mut indexable_buf),
                 tid: [gx * tg[0] + lx, gy * tg[1] + ly, gz * tg[2] + lz],
                 gid: [gx, gy, gz],
                 local: [lx, ly, lz],
             };
-            steps_total += run_thread(&mut th, bind, data, counters,
-                                      &mut tgsm, &match_end, &else_at)?;
+            let r = run_thread(&mut th, bind, data, counters,
+                               &mut tgsm, &match_end, &else_at);
+            temps_buf = th.temps;
+            indexable_buf = th.indexable;
+            steps_total += r?;
         }}}
     }}}
     Ok((total, steps_total))
@@ -523,7 +538,7 @@ fn run_thread(th: &mut Thread, bind: &Bindings,
     let mut switch_matched = false;
     while pc < prog.instrs.len() {
         steps += 1;
-        if steps > 2_000_000 {
+        if steps > 20_000_000 {
             return Err("step cap".into());
         }
         let ins = &prog.instrs[pc];
@@ -1079,7 +1094,7 @@ mod tests {
         let prog = decode(&dxbc(toks)).expect("decode");
         let mut data: HashMap<u64, Vec<u8>> = HashMap::new();
         data.insert(7, vec![0u8; 64]);
-        let bind = Bindings { srvs: vec![], uavs: vec![7], cbs: vec![], tex: HashMap::new(), srv_fmt: vec![], uav_fmt: vec![] };
+        let bind = Bindings { srvs: vec![], uavs: vec![7], cbs: vec![], tex: HashMap::new(), srv_fmt: vec![], uav_fmt: vec![], cb_data: vec![] };
         let mut counters = HashMap::new();
         let (threads, _) = dispatch(&prog, [1, 1, 1], &bind, &mut data, &mut counters)
             .expect("dispatch");
