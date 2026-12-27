@@ -626,6 +626,12 @@ fn ctx_state() -> &'static Mutex<CtxState> {
 }
 /// Every SRV ever bound on any stage (the guest unbinds VS/PS SRVs
 /// before the geometry draws we inspect, so current state is empty).
+/// Every SRV/UAV object we created, to scan guest memory for where the
+/// guest actually stores them (its descriptor tables bind all-zero).
+fn srv_objects() -> &'static Mutex<std::collections::HashSet<u64>> {
+    static M: OnceLock<Mutex<std::collections::HashSet<u64>>> = OnceLock::new();
+    M.get_or_init(|| Mutex::new(std::collections::HashSet::new()))
+}
 fn srv_history() -> &'static Mutex<Vec<u64>> {
     static M: OnceLock<Mutex<Vec<u64>>> = OnceLock::new();
     M.get_or_init(|| Mutex::new(Vec::new()))
@@ -1192,6 +1198,9 @@ fn make_create_handler(slot: usize) -> u64 {
                 resource_data().lock().unwrap().insert(obj, data);
             }
         }
+        if slot == 7 || slot == 8 {
+            srv_objects().lock().unwrap().insert(obj);
+        }
         if (7..=10).contains(&slot) {
             view_resource().lock().unwrap().insert(obj, arg(c, 1));
             static LOGGED: AtomicU64 = AtomicU64::new(0);
@@ -1326,6 +1335,25 @@ fn make_swapchain() -> u64 {
             *fs = FrameStats::default();
         } else {
             *frame_stats().lock().unwrap() = FrameStats::default();
+        }
+        if n % 600 == 0 && n > 0 {
+            // Where do created SRV/UAV pointers live in guest memory?
+            // The bound descriptor tables (0x142373450 / 0x142384710)
+            // are all-zero; scan .data for any known SRV object.
+            let objs = srv_objects().lock().unwrap();
+            let (mut hits, mut first) = (0usize, 0u64);
+            let base = 0x14230_0000u64;
+            if crate::dispatch::plausible_mem(base, 0x20_0000) {
+                for i in 0..(0x20_0000 / 8) {
+                    let v = unsafe { *((base as *const u64).add(i)) };
+                    if v != 0 && objs.contains(&v) {
+                        hits += 1;
+                        if first == 0 { first = base + (i * 8) as u64; }
+                    }
+                }
+            }
+            crate::glog!("[gow.vk.native.d3d11] SRVSCAN frame {n} created={} hits_in_data={hits} first=0x{first:x}",
+                objs.len());
         }
         if !crate::vk_native::bridge::is_enabled() {
             c.gpr.rax = S_OK; // no native backend selected: keep the loop alive
@@ -2075,7 +2103,22 @@ fn make_d3d11_context() -> u64 {
         // slot (instance/normal stream) must not overwrite it -- doing
         // so left vb=0x206/stride=518 garbage on indirect draws (run 249).
         let c = &mut *cpu;
-        if arg(c, 1) != 0 { c.gpr.rax = S_OK; return; }
+        {
+            // Instance streams bind at slot>0 and were silently dropped;
+            // log them (the VS world rows may arrive this way, not via SRV).
+            static LOGGED: AtomicU64 = AtomicU64::new(0);
+            let (start, num, pp) = (arg(c, 1), arg(c, 2), arg(c, 3));
+            if start != 0 && LOGGED.fetch_add(1, Ordering::Relaxed) % 5000 == 0 {
+                let first = if pp != 0 && crate::dispatch::plausible_mem(pp, 8) {
+                    *(pp as *const u64) } else { 0 };
+                let stride = if arg(c, 4) != 0
+                    && crate::dispatch::plausible_mem(arg(c, 4), 4) {
+                    *(arg(c, 4) as *const u32) } else { 0 };
+                crate::glog!("[gow.vk.native.d3d11] IASetVertexBuffers start={start} num={num} first=0x{first:x} stride={stride} caller_rva=0x{:x}",
+                    c.rip.wrapping_sub(c.image_base));
+            }
+            if start != 0 { c.gpr.rax = S_OK; return; }
+        }
         let (pp, strides, offsets) = (arg(c, 3), arg(c, 4), arg(c, 5));
         if pp != 0 && crate::dispatch::plausible_mem(pp, 8) {
             let vb = *(pp as *const u64);
