@@ -1625,21 +1625,10 @@ unsafe fn exec_compute(c: &mut GowCpu, slot: usize, st: &CtxState) {
     let resolve = |vs: &Vec<u64>| -> Vec<u64> {
         vs.iter().map(|&v| vr.get(&v).copied().unwrap_or(v)).collect()
     };
-    let descs = resource_descs().lock().unwrap();
-    let view_fmt = |vs: &Vec<u64>| -> Vec<u32> {
-        vs.iter().map(|v| descs.get(v)
-            .map(|d| u32::from_le_bytes(d[0..4].try_into().unwrap()))
-            .unwrap_or(0)).collect()
-    };
     let bind = crate::dxbc_compute::Bindings {
         srvs: resolve(&st.cs_srvs),
         uavs: resolve(&st.cs_uavs),
         cbs: st.cs_cbs.clone(),
-        tex: texture_info().lock().unwrap().clone(),
-        srv_fmt: view_fmt(&st.cs_srvs),
-        uav_fmt: view_fmt(&st.cs_uavs),
-        cb_data: st.cs_cbs.iter().map(|id|
-            resource_data().lock().unwrap().get(id).cloned().unwrap_or_default()).collect(),
     };
     static EXECUTED: AtomicU64 = AtomicU64::new(0);
     let mut data = resource_data().lock().unwrap();
@@ -1692,7 +1681,6 @@ fn make_draw_handler(slot: usize) -> u64 {
             // indirect args the draws read. Unsupported shaders are
             // rejected whole by the decoder (state untouched).
             // GOW_CS_EXEC=0 disables.
-            drop(st);
             if std::env::var("GOW_CS_EXEC").map(|v| v != "0").unwrap_or(true) {
                 let stc = ctx_state().lock().unwrap().clone();
                 if stc.cs != 0 {
