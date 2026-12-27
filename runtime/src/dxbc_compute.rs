@@ -41,10 +41,6 @@ struct Instr {
     imms: Vec<u32>,
 }
 
-impl Program {
-    pub fn instr_count(&self) -> usize { self.instrs.len() }
-    pub fn ops(&self) -> Vec<u32> { self.instrs.iter().map(|i| i.op).collect() }
-}
 pub struct Program {
     instrs: Vec<Instr>,
     thread_group: [u32; 3],
@@ -54,12 +50,6 @@ pub struct Program {
     tgsm_sizes: HashMap<u32, usize>,
     icb: Vec<[u32; 4]>,
     indexable: HashMap<u32, usize>,
-    /// UAV slots declared structured/raw (buffer writes: culling,
-    /// instance transform, indirect args). Typed-UAV-only shaders are
-    /// post/lighting passes whose output the diagnostic path never reads.
-    pub uav_buffer_slots: std::collections::HashSet<u32>,
-    match_end: Vec<usize>,
-    else_at: Vec<usize>,
 }
 
 /// Operand layout per opcode: (operands, bare immediates).
@@ -113,9 +103,9 @@ fn supported(op: u32) -> bool {
     matches!(op,
         0|1|2|3|6|7|8|10|14|15|16|17|18|21|22|23|24|25|26|27|28|29|30|
         31|32|33|34|35|36|37|38|39|40|41|42|43|47|48|49|50|51|52|53|54|
-        45|46|55|56|57|58|59|60|61|62|71|72|63|64|65|66|67|68|75|76|77|78|79|80|81|
+        55|56|57|58|59|60|61|62|63|64|65|66|67|68|75|76|77|78|79|80|81|
         82|83|84|85|86|87|88|89|90|95|96|97|98|99|100|101|102|103|104|
-        105|106|109|121|127|129|130|131|132|133|134|135|136|137|138|139|140|141|
+        105|106|121|129|130|131|132|133|134|135|136|137|138|139|140|141|
         142|155|156|157|158|159|160|161|162|163|164|165|166|167|168|169|
         170|171|172|173|174|175|176|177|178|179|180|181|182|183|184|185|
         186|187|188|189|190)
@@ -193,8 +183,7 @@ pub fn decode(dxbc: &[u8]) -> Result<Program, String> {
     let mut prog = Program {
         instrs: Vec::new(), thread_group: [1, 1, 1], temps: 0,
         strides: HashMap::new(), tgsm_sizes: HashMap::new(),
-        icb: Vec::new(), indexable: HashMap::new(), uav_buffer_slots: Default::default(),
-        match_end: Vec::new(), else_at: Vec::new(),
+        icb: Vec::new(), indexable: HashMap::new(),
     };
     let mut i = 2usize;
     while i < length {
@@ -246,21 +235,7 @@ pub fn decode(dxbc: &[u8]) -> Result<Program, String> {
             104 => prog.temps = imms[0] as usize,
             105 => { prog.indexable.insert(imms[0], imms[1] as usize); }
             155 => prog.thread_group = [imms[0].max(1), imms[1].max(1), imms[2].max(1)],
-            157 => {
-                if let Some(o) = ops.first() {
-                    if let Some(ix) = o.indices.first() {
-                        prog.uav_buffer_slots.insert(ix.imm as u32);
-                    }
-                }
-            }
             158 | 162 => {
-                if op == 158 {
-                    if let Some(o) = ops.first() {
-                        if let Some(ix) = o.indices.first() {
-                            prog.uav_buffer_slots.insert(ix.imm as u32);
-                        }
-                    }
-                }
                 if let Some(o) = ops.first() {
                     if let Some(ix) = o.indices.first() {
                         prog.strides.insert((o.reg, ix.imm as u32), imms[0] as usize);
@@ -288,29 +263,6 @@ pub fn decode(dxbc: &[u8]) -> Result<Program, String> {
         prog.instrs.push(Instr { op, token: t, ops, imms });
         i += ln;
     }
-    {
-        let n = prog.instrs.len();
-        prog.match_end = vec![usize::MAX; n];
-        prog.else_at = vec![usize::MAX; n];
-        let mut stack: Vec<usize> = Vec::new();
-        for (pc, ins) in prog.instrs.iter().enumerate() {
-            match ins.op {
-                31 | 48 | 76 => stack.push(pc),
-                18 => { if let Some(&s) = stack.last() { prog.else_at[s] = pc; } }
-                21 | 22 | 23 => {
-                    if let Some(s) = stack.pop() {
-                        prog.match_end[s] = pc;
-                        prog.match_end[pc] = s;
-                        if prog.else_at[s] != usize::MAX {
-                            let e = prog.else_at[s];
-                            prog.match_end[e] = pc;
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
     Ok(prog)
 }
 
@@ -319,13 +271,6 @@ pub struct Bindings {
     pub srvs: Vec<u64>,
     pub uavs: Vec<u64>,
     pub cbs: Vec<u64>,
-    /// resource id -> (width, height, dxgi format) for textures.
-    pub tex: HashMap<u64, (u32, u32, u32)>,
-    /// DXGI format per SRV slot (view desc), 0 = unknown.
-    pub srv_fmt: Vec<u32>,
-    pub uav_fmt: Vec<u32>,
-    /// Cloned CB bytes per slot (hot path: no map lookup per read).
-    pub cb_data: Vec<Vec<u8>>,
 }
 
 fn read_u32(data: &[u8], off: usize) -> u32 {
@@ -375,17 +320,11 @@ impl Thread<'_> {
             8 => {
                 let slot = o.indices.first().map(|x| self.index(x, data, bind)).unwrap_or(0);
                 let vec = o.indices.get(1).map(|x| self.index(x, data, bind)).unwrap_or(0);
-                match bind.cb_data.get(slot as usize) {
-                    Some(d) if !d.is_empty() => std::array::from_fn(|k|
+                let id = bind.cbs.get(slot as usize).copied().unwrap_or(0);
+                match data.get(&id) {
+                    Some(d) => std::array::from_fn(|k|
                         read_u32(d, (vec as usize) * 16 + k * 4)),
-                    _ => {
-                        let id = bind.cbs.get(slot as usize).copied().unwrap_or(0);
-                        match data.get(&id) {
-                            Some(d) => std::array::from_fn(|k|
-                                read_u32(d, (vec as usize) * 16 + k * 4)),
-                            None => [0; 4],
-                        }
-                    }
+                    None => [0; 4],
                 }
             }
             9 => {
@@ -504,30 +443,41 @@ pub fn dispatch(prog: &Program, groups: [u32; 3], bind: &Bindings,
     if total > 4_000_000 {
         return Err(format!("dispatch too large: {total} threads"));
     }
-    let (match_end, else_at) = (&prog.match_end, &prog.else_at);
+    // Matching block ends for structured control flow.
+    let n = prog.instrs.len();
+    let mut match_end = vec![usize::MAX; n];
+    let mut else_at = vec![usize::MAX; n];
+    let mut stack: Vec<usize> = Vec::new();
+    for (pc, ins) in prog.instrs.iter().enumerate() {
+        match ins.op {
+            31 | 48 | 76 => stack.push(pc),
+            18 => { if let Some(&s) = stack.last() { else_at[s] = pc; } }
+            21 | 22 | 23 => {
+                if let Some(s) = stack.pop() {
+                    match_end[s] = pc;
+                    match_end[pc] = s;
+                    if else_at[s] != usize::MAX { match_end[else_at[s]] = pc; }
+                }
+            }
+            _ => {}
+        }
+    }
     let mut steps_total = 0u64;
     for gz in 0..groups[2] { for gy in 0..groups[1] { for gx in 0..groups[0] {
         let mut tgsm: HashMap<u32, Vec<u8>> = prog.tgsm_sizes.iter()
             .map(|(&k, &sz)| (k, vec![0u8; sz])).collect();
-        let mut temps_buf = vec![[0u32; 4]; prog.temps.max(1)];
-        let mut indexable_buf: HashMap<u32, Vec<[u32; 4]>> = prog.indexable.iter()
-            .map(|(&k, &len)| (k, vec![[0; 4]; len])).collect();
         for lz in 0..tg[2] { for ly in 0..tg[1] { for lx in 0..tg[0] {
-            for t in temps_buf.iter_mut() { *t = [0; 4]; }
-            for v in indexable_buf.values_mut() { for t in v.iter_mut() { *t = [0; 4]; } }
             let mut th = Thread {
                 prog,
-                temps: std::mem::take(&mut temps_buf),
-                indexable: std::mem::take(&mut indexable_buf),
+                temps: vec![[0; 4]; prog.temps.max(1)],
+                indexable: prog.indexable.iter()
+                    .map(|(&k, &len)| (k, vec![[0; 4]; len])).collect(),
                 tid: [gx * tg[0] + lx, gy * tg[1] + ly, gz * tg[2] + lz],
                 gid: [gx, gy, gz],
                 local: [lx, ly, lz],
             };
-            let r = run_thread(&mut th, bind, data, counters,
-                               &mut tgsm, match_end, else_at);
-            temps_buf = th.temps;
-            indexable_buf = th.indexable;
-            steps_total += r?;
+            steps_total += run_thread(&mut th, bind, data, counters,
+                                      &mut tgsm, &match_end, &else_at)?;
         }}}
     }}}
     Ok((total, steps_total))
@@ -568,17 +518,11 @@ fn run_thread(th: &mut Thread, bind: &Bindings,
     let mut switch_matched = false;
     while pc < prog.instrs.len() {
         steps += 1;
-        static CAP: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-        if steps > *CAP.get_or_init(|| std::env::var("GOW_CS_STEP_CAP").ok()
-                .and_then(|v| v.parse().ok()).unwrap_or(2_000_000)) {
-            return Err(format!("step cap pc={pc} op={} tid={:?}", prog.instrs[pc].op, th.tid));
+        if steps > 2_000_000 {
+            return Err("step cap".into());
         }
         let ins = &prog.instrs[pc];
         let op = ins.op;
-        static TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if *TRACE.get_or_init(|| std::env::var("GOW_CS_TRACE").is_ok()) && steps < 200 {
-            eprintln!("pc={pc} op={op} ctrl={ctrl:?}");
-        }
         let src = |th: &Thread, i: usize, data: &HashMap<u64, Vec<u8>>| {
             th.read(&ins.ops[i], data, bind)
         };
@@ -785,12 +729,7 @@ fn run_thread(th: &mut Thread, bind: &Bindings,
                 pc += 1;
             }
             169..=189 => {
-                atomic(th, ins, bind, data, counters, tgsm)?;
-                pc += 1;
-            }
-            45 | 46 | 71 | 72 | 109 | 127 => {
-                let val = texture_op(th, ins, bind, data);
-                dst_write!(0, val);
+                pc = atomic(th, ins, bind, data, counters, tgsm)?;
                 pc += 1;
             }
             61 | 121 => { // resinfo / bufinfo: element count in x
@@ -895,123 +834,10 @@ fn run_thread(th: &mut Thread, bind: &Bindings,
     Ok(steps)
 }
 
-
-/// Decode one texel/element at byte offset per DXGI format.
-/// Float/unorm formats return f32 bits; uint/sint return raw ints.
-fn decode_texel(data: &[u8], off: usize, fmt: u32) -> [u32; 4] {
-    let u16at = |o: usize| -> u16 {
-        if o + 2 <= data.len() { u16::from_le_bytes(data[o..o+2].try_into().unwrap()) } else { 0 }
-    };
-    match fmt {
-        2 | 3 | 4 => std::array::from_fn(|k| read_u32(data, off + k * 4)),
-        6 | 7 | 8 | 9 => [read_u32(data, off), read_u32(data, off + 4),
-                          read_u32(data, off + 8), 0x3f800000],
-        10 => std::array::from_fn(|k| b(f16_to_f32(u16at(off + k * 2)))),
-        11 | 12 | 13 => std::array::from_fn(|k| u16at(off + k * 2) as u32),
-        16 | 17 | 18 | 19 => [b(f16_to_f32(u16at(off))), b(f16_to_f32(u16at(off + 2))),
-                               0, 0x3f800000],
-        24 => { let v = read_u32(data, off);
-                [b((v & 0x3ff) as f32 / 1023.0), b((v >> 10 & 0x3ff) as f32 / 1023.0),
-                 b((v >> 20 & 0x3ff) as f32 / 1023.0), b((v >> 30) as f32 / 3.0)] }
-        26 => { let v = read_u32(data, off);
-                let f11 = |x: u32| -> f32 {
-                    let e = (x >> 6) & 0x1f; let m = x & 0x3f;
-                    if e == 0 { m as f32 * 2f32.powi(-20) }
-                    else if e == 31 { if m == 0 { f32::INFINITY } else { f32::NAN } }
-                    else { (1.0 + m as f32 / 64.0) * 2f32.powi(e as i32 - 15) }
-                };
-                let f10 = |x: u32| -> f32 {
-                    let e = (x >> 5) & 0x1f; let m = x & 0x1f;
-                    if e == 0 { m as f32 * 2f32.powi(-19) }
-                    else if e == 31 { if m == 0 { f32::INFINITY } else { f32::NAN } }
-                    else { (1.0 + m as f32 / 32.0) * 2f32.powi(e as i32 - 15) }
-                };
-                [b(f11(v & 0x7ff)), b(f11(v >> 11 & 0x7ff)), b(f10(v >> 22 & 0x3ff)),
-                 0x3f800000] }
-        28 | 29 | 87 | 88 | 91 | 93 => {
-            let v = read_u32(data, off);
-            std::array::from_fn(|k| b((v >> (8 * k) & 0xff) as f32 / 255.0))
-        }
-        30 | 32 => { let v = read_u32(data, off);
-                     std::array::from_fn(|k| v >> (8 * k) & 0xff) }
-        41 | 42 | 43 | 44 => [read_u32(data, off), 0, 0, 0x3f800000],
-        54 => [b(f16_to_f32(u16at(off))), 0, 0, 0x3f800000],
-        56 => [b(u16at(off) as f32 / 65535.0), 0, 0, 0x3f800000],
-        61 => [b(data.get(off).copied().unwrap_or(0) as f32 / 255.0), 0, 0, 0x3f800000],
-        62 | 64 => [data.get(off).copied().unwrap_or(0) as u32, 0, 0, 1],
-        _ => std::array::from_fn(|k| read_u32(data, off + k * 4)),
-    }
-}
-
-fn fmt_bpp(fmt: u32) -> usize {
-    match fmt {
-        1 | 2 | 3 | 4 => 16,
-        6 | 7 | 8 | 9 | 10 | 11 | 12 | 13 => 8,
-        16 | 17 | 18 | 19 | 24 | 25 | 26 | 28 | 29 | 30 | 31 | 32
-        | 41 | 42 | 43 | 44 | 87 | 88 | 91 | 93 => 4,
-        54 | 56 => 2,
-        61 | 62 | 64 => 1,
-        _ => 16,
-    }
-}
-
-/// ld / ld_ms / sample_l / sample_clz / gather4 / gather4_po against the
-/// CPU backing store (nearest texel; mip 0 — backing holds base level).
-fn texture_op(th: &Thread, ins: &Instr, bind: &Bindings,
-              data: &HashMap<u64, Vec<u8>>) -> [u32; 4] {
-    let op = ins.op;
-    // resource operand position: ld 2, sample 2, gather4 2, gather4_po 3
-    let res_i = if op == 127 { 3 } else { 2 };
-    let res = &ins.ops[res_i];
-    let slot = res.indices.first().map(|x| x.imm).unwrap_or(0) as usize;
-    let id = resource_id(res, bind);
-    let Some(buf) = data.get(&id) else { return [0; 4] };
-    let view_fmt = bind.srv_fmt.get(slot).copied().unwrap_or(0);
-    let (w, h, tex_fmt) = bind.tex.get(&id).copied().unwrap_or((0, 0, 0));
-    let fmt = if view_fmt != 0 { view_fmt } else { tex_fmt };
-    let bpp = fmt_bpp(fmt);
-    let coord = th.read(&ins.ops[1], data, bind);
-    let texel = |x: i64, y: i64| -> [u32; 4] {
-        if w > 0 && h > 0 {
-            let cx = x.clamp(0, w as i64 - 1) as usize;
-            let cy = y.clamp(0, h as i64 - 1) as usize;
-            decode_texel(buf, (cy * w as usize + cx) * bpp, fmt)
-        } else {
-            decode_texel(buf, (x.max(0) as usize) * bpp, fmt)
-        }
-    };
-    match op {
-        45 | 46 => texel(coord[0] as i32 as i64, coord[1] as i32 as i64),
-        71 => { // sample_c_lz: compare ref (operand 4) against depth texel
-            let u = f(coord[0]); let v = f(coord[1]);
-            let t = texel((u * w.max(1) as f32) as i64, (v * h.max(1) as f32) as i64);
-            let refv = th.read(&ins.ops[4], data, bind)[0];
-            [b(if f(refv) <= f(t[0]) { 1.0 } else { 0.0 }), 0, 0, 0]
-        }
-        72 => {
-            let u = f(coord[0]); let v = f(coord[1]);
-            texel((u * w.max(1) as f32) as i64, (v * h.max(1) as f32) as i64)
-        }
-        109 | 127 => { // gather4: red of 2x2 footprint (w,z,y,x order)
-            let u = f(coord[0]); let v = f(coord[1]);
-            let (mut bx, mut by) = ((u * w.max(1) as f32 - 0.5).floor() as i64,
-                                    (v * h.max(1) as f32 - 0.5).floor() as i64);
-            if op == 127 {
-                let off = th.read(&ins.ops[2], data, bind);
-                bx += off[0] as i32 as i64;
-                by += off[1] as i32 as i64;
-            }
-            [texel(bx, by + 1)[0], texel(bx + 1, by + 1)[0],
-             texel(bx + 1, by)[0], texel(bx, by)[0]]
-        }
-        _ => [0; 4],
-    }
-}
-
 fn atomic(th: &mut Thread, ins: &Instr, bind: &Bindings,
           data: &mut HashMap<u64, Vec<u8>>,
           counters: &mut HashMap<u64, u32>,
-          tgsm: &mut HashMap<u32, Vec<u8>>) -> Result<(), String> {
+          tgsm: &mut HashMap<u32, Vec<u8>>) -> Result<usize, String> {
     let prog = th.prog;
     let op = ins.op;
     if op == 178 || op == 179 {
@@ -1023,7 +849,7 @@ fn atomic(th: &mut Thread, ins: &Instr, bind: &Bindings,
                   else { *c = c.saturating_sub(1); *c };
         let o = ins.ops[0].clone();
         th.write(&o, [old, 0, 0, 0], data, bind);
-        return Ok(());
+        return Ok(0);
     }
     // imm_atomic_*: dstOrig, res, offset, [cmp,] val
     // atomic_*: res, offset, [cmp,] val
@@ -1076,7 +902,7 @@ fn atomic(th: &mut Thread, ins: &Instr, bind: &Bindings,
         let o = ins.ops[0].clone();
         th.write(&o, [old, 0, 0, 0], data, bind);
     }
-    Ok(())
+    Ok(0)
 }
 
 #[cfg(test)]
@@ -1130,7 +956,7 @@ mod tests {
         let prog = decode(&dxbc(toks)).expect("decode");
         let mut data: HashMap<u64, Vec<u8>> = HashMap::new();
         data.insert(7, vec![0u8; 64]);
-        let bind = Bindings { srvs: vec![], uavs: vec![7], cbs: vec![], tex: HashMap::new(), srv_fmt: vec![], uav_fmt: vec![], cb_data: vec![] };
+        let bind = Bindings { srvs: vec![], uavs: vec![7], cbs: vec![] };
         let mut counters = HashMap::new();
         let (threads, _) = dispatch(&prog, [1, 1, 1], &bind, &mut data, &mut counters)
             .expect("dispatch");
