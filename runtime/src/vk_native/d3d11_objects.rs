@@ -72,6 +72,7 @@ pub fn choose_feature_level(requested: &[u32]) -> Option<u32> {
 /// therefore only *read* these pre-built vtables.
 struct GfxState {
     resource_vt: u64,
+    view_vt: u64,
     device_obj: u64,
     context_obj: u64,
     swapchain_obj: u64,
@@ -110,6 +111,7 @@ fn state() -> &'static Mutex<GfxState> {
         let dxgi_device_obj = make_com_object(make_dxgi_device());
         Mutex::new(GfxState {
             resource_vt: make_resource_vtable(),
+            view_vt: make_view_vtable(),
             device_obj,
             context_obj,
             swapchain_obj,
@@ -235,7 +237,7 @@ fn is_known_iid(d0: u64, d1: u64) -> bool {
     const IDXGI_ADAPTER3: (u64, u64) =
         iid_of(0x6459_6719, 0x11c0, 0x4c00, [0xb5, 0xd8, 0x13, 0xad, 0xb8, 0xbc, 0x3a, 0x8f]);
     const IDXGI_DEVICE: (u64, u64) =
-        iid_of(0x54ec_77b8, 0xef17, 0x4a70, [0xbf, 0x9f, 0x9b, 0x1a, 0x9c, 0x0e, 0x38, 0x05]);
+        iid_of(0x54ec_77fa, 0x1377, 0x44e6, [0x8c, 0x32, 0x88, 0xfd, 0x5f, 0x44, 0xc8, 0x4c]);
     // ID3D11Device1: the engine QIs it right after D3D11CreateDevice and
     // builds its whole device wrapper around the result; rejecting it left
     // that wrapper null and every later buffer init wrote through offset
@@ -258,6 +260,8 @@ fn is_known_iid(d0: u64, d1: u64) -> bool {
         iid_of(0x6459_67a4, 0x1392, 0x4310, [0xa7, 0x98, 0x80, 0x53, 0xce, 0x3e, 0x93, 0xfd]);
     const ID3D11_CTX_X: (u64, u64) =
         iid_of(0xb2da_ad8b, 0x03d4, 0x4dbf, [0x95, 0xeb, 0x32, 0xab, 0x4b, 0x63, 0xd0, 0xab]);
+    const IDXGI_SWAPCHAIN3: (u64, u64) =
+        iid_of(0x94d9_9bdb, 0xf1f8, 0x4ab0, [0xb2, 0x37, 0x7d, 0x26, 0x03, 0x6b, 0xda, 0x6a]);
     let passed = (d0, d1);
     // Accept the base factory/device/swapchain, the adapter chain and
     // IDXGIFactory6: graphics init (f_993210) QIs Factory6 to enumerate
@@ -282,6 +286,7 @@ fn is_known_iid(d0: u64, d1: u64) -> bool {
         || passed == ID3D11_DEVICE_X
         || passed == IDXGI_ADAPTER_X
         || passed == ID3D11_CTX_X
+        || passed == IDXGI_SWAPCHAIN3
 }
 
 /// Encode a GUID as the two little-endian qwords a COM caller passes in `riid`.
@@ -369,11 +374,13 @@ pub fn make_dxgi_factory() -> u64 {
     // optional caps here; a NOT_FOUND or garbage read made its VRAM math wrong).
     let check_feature = hostcall::register(|cpu| unsafe {
         let c = &mut *cpu;
-        // CheckFeatureSupport(this, Feature, pData, DataSize)
-        let out = arg(c, 2);
-        let size = arg(c, 3);
-        if out != 0 {
-            std::ptr::write_bytes(out as *mut u8, 0, (size as usize).min(0x100));
+        // IDXGIFactory5::CheckFeatureSupport(this, Feature, pData, DataSize);
+        // DXGI_FEATURE_PRESENT_ALLOW_TEARING (0) answers a BOOL.
+        let (feature, out, size) = (arg(c, 1), arg(c, 2), arg(c, 3) as usize);
+        crate::glog!("[gow.vk.native.d3d11] Factory CheckFeatureSupport feature={feature} size={size}");
+        if out != 0 && crate::dispatch::plausible_mem(out, size.min(0x100) as u64) {
+            std::ptr::write_bytes(out as *mut u8, 0, size.min(0x100));
+            if feature == 0 && size >= 4 { *(out as *mut u32) = 1; }
         }
         c.gpr.rax = S_OK;
     });
@@ -464,7 +471,6 @@ fn make_dxgi_adapter() -> u64 {
     // 5 GetPrivateData,6 GetParent,7 EnumOutputs,8 GetDesc,9 CheckInterfaceSupport.
     // Grown to 16: the engine also probes later adapter slots (10+ / IAdapter3
     // GetDesc1/GetDesc3) during its GPU scan; a short vtable read host memory.
-    const VT_LEN: usize = 16;
     let query = make_query_interface();
     let addref = hostcall::register(|cpu| unsafe { (*cpu).gpr.rax = 1; });
     let release = hostcall::register(|cpu| unsafe { (*cpu).gpr.rax = 0; });
@@ -516,22 +522,33 @@ fn make_dxgi_adapter() -> u64 {
         if out != 0 { *(out as *mut u64) = 0; }
         c.gpr.rax = S_OK;
     });
-    // Later adapter slots (IDXGIAdapter2/3 GetDesc1/GetDesc3, QueryVideoMemoryInfo):
-    // the engine's GPU scan touches them. Zero the out buffer and answer S_OK so
-    // it never reads uninitialized fields, but never a null vtable slot.
-    let adapter_extra = hostcall::register(|cpu| unsafe {
+    // IDXGIAdapter3: 12/13 content-protection events, 14 QueryVideoMemoryInfo
+    // (this, NodeIndex, MemorySegmentGroup, DXGI_QUERY_VIDEO_MEMORY_INFO*),
+    // 15 SetVideoMemoryReservation, 16/17 budget-change events. The old
+    // adapter_extra zeroed 0x100 bytes at arg(c,1) -- the NodeIndex VALUE
+    // treated as a pointer -- and left Budget=0, which can gate the
+    // guest's residency/descriptor-table population.
+    let query_vmem = hostcall::register(|cpu| unsafe {
         let c = &mut *cpu;
-        let out = arg(c, 1);
-        if out != 0 {
-            std::ptr::write_bytes(out as *mut u8, 0, 0x100);
+        let out = arg(c, 3);
+        crate::glog!("[gow.vk.native.d3d11] QueryVideoMemoryInfo node={} group={} out=0x{out:x} caller_rva=0x{:x}",
+            arg(c, 1), arg(c, 2), c.rip.wrapping_sub(c.image_base));
+        if out != 0 && crate::dispatch::plausible_mem(out, 32) {
+            let b = out as *mut u64;
+            *b = 4u64 << 30;        // Budget
+            *b.add(1) = 0;          // CurrentUsage
+            *b.add(2) = 4u64 << 30; // AvailableForReservation
+            *b.add(3) = 0;          // CurrentReservation
         }
         c.gpr.rax = S_OK;
     });
+    let adapter_ok = hostcall::register(|cpu| unsafe { (*cpu).gpr.rax = S_OK; });
     hostcall::build_vtable(
         &[(0, query), (1, addref), (2, release), (SLOT_ADAPTER_GET_PARENT, get_parent), (7, enum_outputs), (8, get_desc),
           (9, check_support), (SLOT_ADAPTER_GET_DESC1, get_desc1), (11, get_desc1),
-          (12, get_desc1), (13, adapter_extra), (14, adapter_extra), (15, adapter_extra)],
-        VT_LEN,
+          (12, adapter_ok), (13, adapter_ok), (14, query_vmem),
+          (15, adapter_ok), (16, adapter_ok), (17, adapter_ok), (18, get_desc1)],
+        24,
     )
 }
 
@@ -1057,18 +1074,18 @@ fn pair_cache() -> &'static Mutex<std::collections::HashMap<u64,
 }
 
 fn make_resource_vtable() -> u64 {
-    // Generic ID3D11Resource/View/State: QI/AddRef/Release, GetDevice (3),
-    // GetPrivateData/SetPrivateData/SetPrivateDataInterface (4/5/6),
-    // GetType (7, resource), Evict (8), GetDesc (9 on buffer/texture/views).
+    // ID3D11Resource: DeviceChild 0..6, GetType 7, SetEvictionPriority 8,
+    // GetEvictionPriority 9 (returns UINT in RAX); Buffer/Texture GetDesc 10.
+    // The old shared vtable answered GetDesc at 8/9 too, so a guest calling
+    // GetEvictionPriority got a 0x60-byte desc written over its locals.
     const VT_LEN: usize = 16;
     let query = make_query_interface();
     let addref = hostcall::register(|cpu| unsafe { (*cpu).gpr.rax = 1; });
     let release = hostcall::register(|cpu| unsafe { (*cpu).gpr.rax = 0; });
     let get_device = hostcall::register(|cpu| unsafe {
         let c = &mut *cpu;
-        let out = arg(c, 1);
         let dev = state().lock().unwrap().device_obj;
-        store_out(out, dev);
+        store_out(arg(c, 1), dev);
     });
     let get_desc = hostcall::register(|cpu| unsafe {
         let c = &mut *cpu;
@@ -1080,21 +1097,61 @@ fn make_resource_vtable() -> u64 {
                 None => std::ptr::write_bytes(out as *mut u8, 0, 0x60),
             }
         }
-        c.gpr.rax = S_OK;
     });
     let get_type = hostcall::register(|cpu| unsafe {
         // ID3D11Resource::GetType(this, D3D11_RESOURCE_DIMENSION*)
         let c = &mut *cpu;
         let out = arg(c, 1);
         if out != 0 && crate::dispatch::plausible_mem(out, 4) {
-            *(out as *mut u32) = 3; // TEXTURE2D
+            let dim = if texture_info().lock().unwrap().contains_key(&arg(c, 0)) {
+                3 // TEXTURE2D
+            } else { 1 }; // BUFFER
+            *(out as *mut u32) = dim;
         }
-        c.gpr.rax = S_OK;
+    });
+    let ok = hostcall::register(|cpu| unsafe { (*cpu).gpr.rax = S_OK; });
+    let get_evict = hostcall::register(|cpu| unsafe { (*cpu).gpr.rax = 0; });
+    hostcall::build_vtable(
+        &[(0, query), (1, addref), (2, release), (3, get_device),
+          (7, get_type), (8, ok), (9, get_evict), (10, get_desc),
+          (11, get_desc), (12, get_desc), (13, get_desc)],
+        VT_LEN,
+    )
+}
+
+fn make_view_vtable() -> u64 {
+    // ID3D11View: DeviceChild 0..6, GetResource 7; SRV/UAV/RTV/DSV GetDesc 8.
+    // Sharing the resource vtable made GetResource write a u32 dimension
+    // over the guest's resource pointer.
+    const VT_LEN: usize = 16;
+    let query = make_query_interface();
+    let addref = hostcall::register(|cpu| unsafe { (*cpu).gpr.rax = 1; });
+    let release = hostcall::register(|cpu| unsafe { (*cpu).gpr.rax = 0; });
+    let get_device = hostcall::register(|cpu| unsafe {
+        let c = &mut *cpu;
+        let dev = state().lock().unwrap().device_obj;
+        store_out(arg(c, 1), dev);
+    });
+    let get_resource = hostcall::register(|cpu| unsafe {
+        let c = &mut *cpu;
+        let res = view_resource().lock().unwrap()
+            .get(&arg(c, 0)).copied().unwrap_or(0);
+        store_out(arg(c, 1), res);
+    });
+    let get_desc = hostcall::register(|cpu| unsafe {
+        let c = &mut *cpu;
+        let out = arg(c, 1);
+        if out != 0 && crate::dispatch::plausible_mem(out, 0x60) {
+            let desc = resource_descs().lock().unwrap().get(&arg(c, 0)).copied();
+            match desc {
+                Some(d) => std::ptr::copy_nonoverlapping(d.as_ptr(), out as *mut u8, 0x60),
+                None => std::ptr::write_bytes(out as *mut u8, 0, 0x60),
+            }
+        }
     });
     hostcall::build_vtable(
         &[(0, query), (1, addref), (2, release), (3, get_device),
-          (7, get_type), (8, get_desc), (9, get_desc), (10, get_desc),
-          (11, get_desc), (12, get_desc), (13, get_desc)],
+          (7, get_resource), (8, get_desc)],
         VT_LEN,
     )
 }
@@ -1109,7 +1166,8 @@ fn make_create_handler(slot: usize) -> u64 {
                 arg(c,0), arg(c,1), arg(c,2), arg(c,3), arg(c,4), arg(c,5),
                 c.rip.wrapping_sub(c.image_base));
         }
-        let vt = state().lock().unwrap().resource_vt;
+        let vt = { let st = state().lock().unwrap();
+            if (7..=10).contains(&slot) { st.view_vt } else { st.resource_vt } };
         let obj = make_com_object(vt);
         let desc_ptr = if (7..=10).contains(&slot) { arg(c, 2) } else { arg(c, 1) };
         if desc_ptr != 0 && crate::dispatch::plausible_mem(desc_ptr, 0x60) {
@@ -1392,11 +1450,21 @@ fn make_d3d11_device() -> u64 {
         (*cpu).gpr.rax = E_NOTIMPL;
     });
     let check_format = hostcall::register(|cpu| unsafe {
-        // CheckFormatSupport(this, format, UINT* out). Claim 2D texture + RT.
+        // CheckFormatSupport(this, format, UINT* out). The old mask
+        // 0x1|0x40 is BUFFER|TEXTURE3D only -- no TEXTURE2D, SHADER_LOAD/
+        // SAMPLE, RENDER_TARGET or TYPED_UAV -- so a guest validating
+        // format support before registering a resource in its SRV/UAV
+        // descriptor table rejected every registration (all binds zero).
+        // Claim the full FL11_1 format-support mask (minus video).
         let c = &mut *cpu;
         let out = arg(c, 2);
-        if out != 0 {
-            *(out as *mut u32) = 0x1 | 0x40;
+        static LOGGED: AtomicU64 = AtomicU64::new(0);
+        if LOGGED.fetch_add(1, Ordering::Relaxed) < 20 {
+            crate::glog!("[gow.vk.native.d3d11] CheckFormatSupport fmt={} caller_rva=0x{:x}",
+                arg(c, 1), c.rip.wrapping_sub(c.image_base));
+        }
+        if out != 0 && crate::dispatch::plausible_mem(out, 4) {
+            *(out as *mut u32) = 0x07ff_ffff;
         }
         c.gpr.rax = S_OK;
     });
@@ -1413,11 +1481,29 @@ fn make_d3d11_device() -> u64 {
     // The engine probes 11_1 options (UAV loads, etc.) right after creation;
     // E_NOTIMPL here reads as "unsupported" garbage downstream.
     let check_feature_support = hostcall::register(|cpu| unsafe {
+        // Zeroed caps read as TiledResourcesTier=0 / TypedUAVLoad=false /
+        // MapOnDefaultBuffers=false and can drop the guest into a fallback
+        // path that never populates its SRV/UAV descriptor table. Answer
+        // FL11_1-plausible caps: boolean/tier fields 1 (tier 2 where the
+        // first field is a tier), logged so we know what it probes.
         let c = &mut *cpu;
-        let out = arg(c, 2);
-        let size = arg(c, 3);
-        if out != 0 {
-            std::ptr::write_bytes(out as *mut u8, 0, (size as usize).min(0x100));
+        let (feature, out, size) = (arg(c, 1), arg(c, 2), arg(c, 3) as usize);
+        static LOGGED: AtomicU64 = AtomicU64::new(0);
+        if LOGGED.fetch_add(1, Ordering::Relaxed) < 30 {
+            crate::glog!("[gow.vk.native.d3d11] CheckFeatureSupport feature={feature} size={size} caller_rva=0x{:x}",
+                c.rip.wrapping_sub(c.image_base));
+        }
+        if out != 0 && crate::dispatch::plausible_mem(out, size.min(0x100) as u64) {
+            let n = size.min(0x100);
+            std::ptr::write_bytes(out as *mut u8, 0, n);
+            if matches!(feature, 5 | 10 | 14 | 15 | 17 | 20 | 22) {
+                for i in 0..(n / 4).min(16) {
+                    *((out as *mut u32).add(i)) = 1;
+                }
+                if matches!(feature, 10 | 14) && n >= 4 {
+                    *(out as *mut u32) = 2; // TiledResourcesTier
+                }
+            }
         }
         c.gpr.rax = S_OK;
     });
@@ -2577,6 +2663,18 @@ mod tests {
         assert!((ndc[0][2] - 1.0).abs() < 1e-6);
         // No matrix in zeroed CB: honest None, not a fake identity.
         assert!(super::find_mvp(&vec![0u8; 256], &pts).is_none());
+    }
+
+    #[test]
+    fn dxgi_device_and_swapchain3_iids_accepted() {
+        // IDXGIDevice {54ec77fa-1377-44e6-8c32-88fd5f44c84c}: the old
+        // constant was a different GUID, so QI always rejected it.
+        let (d0, d1) = super::iid_of(0x54ec_77fa, 0x1377, 0x44e6,
+            [0x8c, 0x32, 0x88, 0xfd, 0x5f, 0x44, 0xc8, 0x4c]);
+        assert!(super::is_known_iid(d0, d1));
+        let (d0, d1) = super::iid_of(0x94d9_9bdb, 0xf1f8, 0x4ab0,
+            [0xb2, 0x37, 0x7d, 0x26, 0x03, 0x6b, 0xda, 0x6a]);
+        assert!(super::is_known_iid(d0, d1));
     }
 
     #[test]
