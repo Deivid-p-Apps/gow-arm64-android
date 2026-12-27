@@ -1595,12 +1595,6 @@ fn uav_counters() -> &'static Mutex<std::collections::HashMap<u64, u32>> {
     M.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
 }
 
-/// Set once the guest issues an indirect draw (the geometry burst).
-/// Buffer compute before that is loading-phase work whose results the
-/// diagnostic path never reads; executing it on CPU slows loading ~4x.
-static INDIRECT_SEEN: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-
 /// Run one Dispatch/DispatchIndirect through the DXBC compute interpreter.
 unsafe fn exec_compute(c: &mut GowCpu, slot: usize, st: &CtxState) {
     let prog = {
@@ -1608,13 +1602,7 @@ unsafe fn exec_compute(c: &mut GowCpu, slot: usize, st: &CtxState) {
         cache.entry(st.cs).or_insert_with(|| {
             let bc = shader_data().lock().unwrap().get(&st.cs).cloned()?;
             match crate::dxbc_compute::decode(&bc) {
-                Ok(p) => {
-                    use std::collections::hash_map::DefaultHasher;
-                    use std::hash::{Hash, Hasher};
-                    let mut h = DefaultHasher::new(); bc.hash(&mut h);
-                    crate::glog!("[gow.cs] cs=0x{:x} hash={:016x} len={}", st.cs, h.finish(), bc.len());
-                    Some(std::sync::Arc::new(p))
-                }
+                Ok(p) => Some(std::sync::Arc::new(p)),
                 Err(e) => {
                     crate::glog!("[gow.cs] cs=0x{:x} not executed: {e}", st.cs);
                     None
@@ -1633,44 +1621,14 @@ unsafe fn exec_compute(c: &mut GowCpu, slot: usize, st: &CtxState) {
         match vals { Some(v) => [v[0], v[1], v[2]], None => return }
     };
     if groups.contains(&0) { return; }
-    // Buffer-writing compute (culling/transform/indirect args) executes
-    // once the burst starts; before that it is loading-phase work whose
-    // results nobody reads and CPU execution slows loading ~4x. Typed-UAV
-    // post passes (230k threads) stay skipped, except small dispatches
-    // after the burst: the indirect-args writer may be one of those.
-    let total_groups = groups[0] as u64 * groups[1] as u64 * groups[2] as u64;
-    if std::env::var("GOW_CS_ALL").map(|v| v != "1").unwrap_or(true)
-        && (!INDIRECT_SEEN.load(Ordering::Relaxed)
-            || (prog.uav_buffer_slots.is_empty() && total_groups > 128)) {
-        return;
-    }
+    let vr = view_resource().lock().unwrap().clone();
     let resolve = |vs: &Vec<u64>| -> Vec<u64> {
-        let vr = view_resource().lock().unwrap();
         vs.iter().map(|&v| vr.get(&v).copied().unwrap_or(v)).collect()
-    };
-    let descs = resource_descs().lock().unwrap();
-    let view_fmt = |vs: &Vec<u64>| -> Vec<u32> {
-        vs.iter().map(|v| descs.get(v)
-            .map(|d| u32::from_le_bytes(d[0..4].try_into().unwrap()))
-            .unwrap_or(0)).collect()
     };
     let bind = crate::dxbc_compute::Bindings {
         srvs: resolve(&st.cs_srvs),
         uavs: resolve(&st.cs_uavs),
         cbs: st.cs_cbs.clone(),
-        tex: {
-            let ti = texture_info().lock().unwrap();
-            let srvs = resolve(&st.cs_srvs);
-            let uavs = resolve(&st.cs_uavs);
-            srvs.iter().chain(uavs.iter())
-                .filter_map(|id| ti.get(id).map(|v| (*id, *v))).collect()
-        },
-        srv_fmt: view_fmt(&st.cs_srvs),
-        uav_fmt: view_fmt(&st.cs_uavs),
-        cb_data: {
-            let rd = resource_data().lock().unwrap();
-            st.cs_cbs.iter().map(|id| rd.get(id).cloned().unwrap_or_default()).collect()
-        },
     };
     static EXECUTED: AtomicU64 = AtomicU64::new(0);
     let mut data = resource_data().lock().unwrap();
@@ -1678,17 +1636,9 @@ unsafe fn exec_compute(c: &mut GowCpu, slot: usize, st: &CtxState) {
     match crate::dxbc_compute::dispatch(&prog, groups, &bind, &mut data, &mut counters) {
         Ok((threads, steps)) => {
             let n = EXECUTED.fetch_add(1, Ordering::Relaxed);
-            if n < 40 || n % 500 == 0 {
-                let uav_nz: Vec<String> = bind.uavs.iter().enumerate()
-                    .filter(|(_, id)| **id != 0)
-                    .map(|(i, id)| {
-                        let nz = data.get(id)
-                            .map(|d| d.iter().filter(|b| **b != 0).count())
-                            .unwrap_or(0);
-                        format!("u{i}=0x{id:x}:nz{nz}")
-                    }).collect();
-                crate::glog!("[gow.cs] exec #{n} cs=0x{:x} groups={groups:?} threads={threads} steps={steps} {}",
-                    st.cs, uav_nz.join(" "));
+            if n < 20 || n % 500 == 0 {
+                crate::glog!("[gow.cs] exec #{n} cs=0x{:x} groups={groups:?} threads={threads} steps={steps}",
+                    st.cs);
             }
         }
         Err(e) => {
@@ -1731,7 +1681,6 @@ fn make_draw_handler(slot: usize) -> u64 {
             // indirect args the draws read. Unsupported shaders are
             // rejected whole by the decoder (state untouched).
             // GOW_CS_EXEC=0 disables.
-            drop(st);
             if std::env::var("GOW_CS_EXEC").map(|v| v != "0").unwrap_or(true) {
                 let stc = ctx_state().lock().unwrap().clone();
                 if stc.cs != 0 {
@@ -1773,7 +1722,6 @@ fn make_draw_handler(slot: usize) -> u64 {
         let mut slot = slot;
         let mut indirect: Option<(usize, i64)> = None; // (instances, inst_start)
         if slot == 39 || slot == 40 {
-            INDIRECT_SEEN.store(true, Ordering::Relaxed);
             let (args_res, args_off) = (arg(c, 1), arg(c, 2) as usize);
             let vals: Option<[u32; 5]> = resource_data().lock().unwrap()
                 .get(&args_res).and_then(|d| parse_indirect_args(d, args_off));
@@ -2524,20 +2472,6 @@ fn make_d3d11_context() -> u64 {
             let mut st = ctx_state().lock().unwrap();
             if st.cs_uavs.len() < start + num { st.cs_uavs.resize(start + num, 0); }
             for i in 0..num { st.cs_uavs[start + i] = *((pp as *const u64).add(i)); }
-            // pInitialCounts: -1 keeps the counter, anything else sets it.
-            let counts = arg(c, 4);
-            if counts != 0 && crate::dispatch::plausible_mem(counts, (num * 4) as u64) {
-                let vr = view_resource().lock().unwrap();
-                let mut ctr = uav_counters().lock().unwrap();
-                for i in 0..num {
-                    let v = *((counts as *const u32).add(i));
-                    if v != u32::MAX {
-                        let view = *((pp as *const u64).add(i));
-                        let res = vr.get(&view).copied().unwrap_or(view);
-                        ctr.insert(res, v);
-                    }
-                }
-            }
         }
         c.gpr.rax = S_OK; });
     let set_vs_cb = hostcall::register(|cpu| unsafe {
@@ -2585,26 +2519,7 @@ fn make_d3d11_context() -> u64 {
             (34, set_rt_uav), (35, ok()), (36, ok()),
             (37, ok()), (38, make_draw_handler(38)), (39, make_draw_handler(39)), (40, make_draw_handler(40)),
             (41, make_draw_handler(41)), (42, make_draw_handler(42)), (43, ok()),
-            (46, copy_sub), (47, copy_res), (48, update_sub),
-            (49, hostcall::register(|cpu| unsafe {
-                // CopyStructureCount(this, pDstBuffer, DstAlignedByteOffset,
-                // pSrcView): writes the UAV's alloc/consume counter.
-                let c = &mut *cpu;
-                let (dst, off, src_view) = (arg(c, 1), arg(c, 2) as usize, arg(c, 3));
-                let res = view_resource().lock().unwrap()
-                    .get(&src_view).copied().unwrap_or(src_view);
-                let count = uav_counters().lock().unwrap()
-                    .get(&res).copied().unwrap_or(0);
-                static LOGGED: AtomicU64 = AtomicU64::new(0);
-                if LOGGED.fetch_add(1, Ordering::Relaxed) % 2000 == 0 {
-                    crate::glog!("[gow.vk.native.d3d11] CopyStructureCount dst=0x{dst:x}+{off} src_res=0x{res:x} count={count}");
-                }
-                if let Some(d) = resource_data().lock().unwrap().get_mut(&dst) {
-                    if off + 4 <= d.len() {
-                        d[off..off + 4].copy_from_slice(&count.to_le_bytes());
-                    }
-                }
-                c.gpr.rax = S_OK; })),
+            (46, copy_sub), (47, copy_res), (48, update_sub), (49, ok()),
             (51, ok()), (52, ok()), (53, ok()), (54, ok()), (57, resolve),
             (59, log_srv("HSSetShaderResources")), (60, ok()), (61, ok()), (62, ok()), (63, log_srv("DSSetShaderResources")),
             (64, ok()), (65, ok()), (66, ok()), (67, set_cs_srv), (68, set_cs_uav),
