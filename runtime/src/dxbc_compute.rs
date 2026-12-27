@@ -41,6 +41,10 @@ struct Instr {
     imms: Vec<u32>,
 }
 
+impl Program {
+    pub fn instr_count(&self) -> usize { self.instrs.len() }
+    pub fn ops(&self) -> Vec<u32> { self.instrs.iter().map(|i| i.op).collect() }
+}
 pub struct Program {
     instrs: Vec<Instr>,
     thread_group: [u32; 3],
@@ -538,11 +542,17 @@ fn run_thread(th: &mut Thread, bind: &Bindings,
     let mut switch_matched = false;
     while pc < prog.instrs.len() {
         steps += 1;
-        if steps > 20_000_000 {
-            return Err("step cap".into());
+        static CAP: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+        if steps > *CAP.get_or_init(|| std::env::var("GOW_CS_STEP_CAP").ok()
+                .and_then(|v| v.parse().ok()).unwrap_or(20_000_000)) {
+            return Err(format!("step cap pc={pc} op={} tid={:?}", prog.instrs[pc].op, th.tid));
         }
         let ins = &prog.instrs[pc];
         let op = ins.op;
+        static TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *TRACE.get_or_init(|| std::env::var("GOW_CS_TRACE").is_ok()) && steps < 200 {
+            eprintln!("pc={pc} op={op} ctrl={ctrl:?}");
+        }
         let src = |th: &Thread, i: usize, data: &HashMap<u64, Vec<u8>>| {
             th.read(&ins.ops[i], data, bind)
         };
@@ -749,7 +759,7 @@ fn run_thread(th: &mut Thread, bind: &Bindings,
                 pc += 1;
             }
             169..=189 => {
-                pc = atomic(th, ins, bind, data, counters, tgsm)?;
+                atomic(th, ins, bind, data, counters, tgsm)?;
                 pc += 1;
             }
             45 | 46 | 71 | 72 | 109 | 127 => {
@@ -975,7 +985,7 @@ fn texture_op(th: &Thread, ins: &Instr, bind: &Bindings,
 fn atomic(th: &mut Thread, ins: &Instr, bind: &Bindings,
           data: &mut HashMap<u64, Vec<u8>>,
           counters: &mut HashMap<u64, u32>,
-          tgsm: &mut HashMap<u32, Vec<u8>>) -> Result<usize, String> {
+          tgsm: &mut HashMap<u32, Vec<u8>>) -> Result<(), String> {
     let prog = th.prog;
     let op = ins.op;
     if op == 178 || op == 179 {
@@ -987,7 +997,7 @@ fn atomic(th: &mut Thread, ins: &Instr, bind: &Bindings,
                   else { *c = c.saturating_sub(1); *c };
         let o = ins.ops[0].clone();
         th.write(&o, [old, 0, 0, 0], data, bind);
-        return Ok(0);
+        return Ok(());
     }
     // imm_atomic_*: dstOrig, res, offset, [cmp,] val
     // atomic_*: res, offset, [cmp,] val
@@ -1040,7 +1050,7 @@ fn atomic(th: &mut Thread, ins: &Instr, bind: &Bindings,
         let o = ins.ops[0].clone();
         th.write(&o, [old, 0, 0, 0], data, bind);
     }
-    Ok(0)
+    Ok(())
 }
 
 #[cfg(test)]
