@@ -1623,24 +1623,6 @@ unsafe fn exec_compute(c: &mut GowCpu, slot: usize, st: &CtxState) {
         }).clone()
     };
     let Some(prog) = prog else { return };
-    // Only buffer-writing compute (culling/transform/indirect args) is
-    // worth CPU execution; typed-UAV post passes are skipped unless
-    // GOW_CS_ALL=1. This keeps loading-phase post dispatches (230k
-    // threads each) from stalling the guest.
-    if std::env::var("GOW_CS_ALL").map(|v| v != "1").unwrap_or(true)
-        && (prog.uav_buffer_slots.is_empty()
-            || !INDIRECT_SEEN.load(Ordering::Relaxed)) {
-        if INDIRECT_SEEN.load(Ordering::Relaxed) && prog.uav_buffer_slots.is_empty() {
-            static SKIPPED: AtomicU64 = AtomicU64::new(0);
-            if SKIPPED.fetch_add(1, Ordering::Relaxed) < 40 {
-                let vr = view_resource().lock().unwrap();
-                let uavs: Vec<u64> = st.cs_uavs.iter()
-                    .map(|v| vr.get(v).copied().unwrap_or(*v)).collect();
-                crate::glog!("[gow.cs] skipped typed cs=0x{:x} uavs={uavs:x?}", st.cs);
-            }
-        }
-        return;
-    }
     let groups: [u32; 3] = if slot == 41 {
         [arg(c, 1) as u32, arg(c, 2) as u32, arg(c, 3) as u32]
     } else {
@@ -1651,6 +1633,17 @@ unsafe fn exec_compute(c: &mut GowCpu, slot: usize, st: &CtxState) {
         match vals { Some(v) => [v[0], v[1], v[2]], None => return }
     };
     if groups.contains(&0) { return; }
+    // Buffer-writing compute (culling/transform/indirect args) executes
+    // once the burst starts; before that it is loading-phase work whose
+    // results nobody reads and CPU execution slows loading ~4x. Typed-UAV
+    // post passes (230k threads) stay skipped, except small dispatches
+    // after the burst: the indirect-args writer may be one of those.
+    let total_groups = groups[0] as u64 * groups[1] as u64 * groups[2] as u64;
+    if std::env::var("GOW_CS_ALL").map(|v| v != "1").unwrap_or(true)
+        && (!INDIRECT_SEEN.load(Ordering::Relaxed)
+            || (prog.uav_buffer_slots.is_empty() && total_groups > 128)) {
+        return;
+    }
     let resolve = |vs: &Vec<u64>| -> Vec<u64> {
         let vr = view_resource().lock().unwrap();
         vs.iter().map(|&v| vr.get(&v).copied().unwrap_or(v)).collect()
