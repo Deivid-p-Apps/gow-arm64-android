@@ -1630,6 +1630,15 @@ unsafe fn exec_compute(c: &mut GowCpu, slot: usize, st: &CtxState) {
     if std::env::var("GOW_CS_ALL").map(|v| v != "1").unwrap_or(true)
         && (prog.uav_buffer_slots.is_empty()
             || !INDIRECT_SEEN.load(Ordering::Relaxed)) {
+        if INDIRECT_SEEN.load(Ordering::Relaxed) && prog.uav_buffer_slots.is_empty() {
+            static SKIPPED: AtomicU64 = AtomicU64::new(0);
+            if SKIPPED.fetch_add(1, Ordering::Relaxed) < 40 {
+                let vr = view_resource().lock().unwrap();
+                let uavs: Vec<u64> = st.cs_uavs.iter()
+                    .map(|v| vr.get(v).copied().unwrap_or(*v)).collect();
+                crate::glog!("[gow.cs] skipped typed cs=0x{:x} uavs={uavs:x?}", st.cs);
+            }
+        }
         return;
     }
     let groups: [u32; 3] = if slot == 41 {
@@ -1676,9 +1685,17 @@ unsafe fn exec_compute(c: &mut GowCpu, slot: usize, st: &CtxState) {
     match crate::dxbc_compute::dispatch(&prog, groups, &bind, &mut data, &mut counters) {
         Ok((threads, steps)) => {
             let n = EXECUTED.fetch_add(1, Ordering::Relaxed);
-            if n < 20 || n % 500 == 0 {
-                crate::glog!("[gow.cs] exec #{n} cs=0x{:x} groups={groups:?} threads={threads} steps={steps}",
-                    st.cs);
+            if n < 40 || n % 500 == 0 {
+                let uav_nz: Vec<String> = bind.uavs.iter().enumerate()
+                    .filter(|(_, id)| **id != 0)
+                    .map(|(i, id)| {
+                        let nz = data.get(id)
+                            .map(|d| d.iter().filter(|b| **b != 0).count())
+                            .unwrap_or(0);
+                        format!("u{i}=0x{id:x}:nz{nz}")
+                    }).collect();
+                crate::glog!("[gow.cs] exec #{n} cs=0x{:x} groups={groups:?} threads={threads} steps={steps} {}",
+                    st.cs, uav_nz.join(" "));
             }
         }
         Err(e) => {
