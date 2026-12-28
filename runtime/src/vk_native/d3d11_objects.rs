@@ -1959,10 +1959,10 @@ unsafe fn draw_geometry(c: &mut GowCpu, slot: usize, st: &CtxState,
                     }
                     static LOGGED: AtomicU64 = AtomicU64::new(0);
                     if LOGGED.fetch_add(1, Ordering::Relaxed) < 20 {
-                        crate::glog!("[gow.vk.native.d3d11] DXBC xform vs=0x{:x} vp=cb{}[{}] world t{} stride={} inst={} base={} ok={ok} srv=0x{srv:x} res=0x{res:x} buflen={:?} vs_srvs={:x?} rows0={:?}",
+                        crate::glog!("[gow.vk.native.d3d11] DXBC xform vs=0x{:x} vp=cb{}[{}] world t{} stride={} inst={} base={} ok={ok} srv=0x{srv:x} res=0x{res:x} buflen={:?} vs_srvs={:x?} rows0={:?} inst_start={inst_start} offsets={:?}",
                             st.vs, xf.vp_slot, xf.vp_vec, w.t_slot, w.stride,
                             instances, base_idx, data.get(&res).map(|b| b.len()),
-                            srv_history().lock().unwrap().len(), world_rows.first());
+                            srv_history().lock().unwrap().len(), world_rows.first(), w.offsets);
                     }
                 }
                 if ok {
