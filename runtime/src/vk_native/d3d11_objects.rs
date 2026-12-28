@@ -1673,6 +1673,10 @@ unsafe fn exec_compute(c: &mut GowCpu, slot: usize, st: &CtxState) {
         },
     };
     static EXECUTED: AtomicU64 = AtomicU64::new(0);
+    if EXECUTED.load(Ordering::Relaxed) < 40 {
+        crate::glog!("[gow.cs] dispatching cs=0x{:x} groups={groups:?} buffer_slots={:?}",
+            st.cs, prog.uav_buffer_slots);
+    }
     let mut data = resource_data().lock().unwrap();
     let mut counters = uav_counters().lock().unwrap();
     match crate::dxbc_compute::dispatch(&prog, groups, &bind, &mut data, &mut counters) {
