@@ -1632,7 +1632,10 @@ unsafe fn exec_compute(c: &mut GowCpu, slot: usize, st: &CtxState) {
             .and_then(|d| parse_indirect_args(d, off));
         match vals { Some(v) => [v[0], v[1], v[2]], None => return }
     };
-    if groups.contains(&0) { return; }
+    // D3D11 caps each dimension at 65535; larger values are garbage
+    // args (e.g. float bits in a DispatchIndirect buffer) and would
+    // overflow the thread-count product.
+    if groups.contains(&0) || groups.iter().any(|g| *g > 65535) { return; }
     // Buffer-writing compute (culling/transform/indirect args) executes
     // once the burst starts; before that it is loading-phase work whose
     // results nobody reads and CPU execution slows loading ~4x. Typed-UAV
