@@ -1897,7 +1897,25 @@ unsafe fn draw_geometry(c: &mut GowCpu, slot: usize, st: &CtxState,
             if let (Some(r0), Some(r1), Some(r2), Some(r3)) = (
                 cb_vec(xf.vp_slot, xf.vp_vec), cb_vec(xf.vp_slot, xf.vp_vec + 1),
                 cb_vec(xf.vp_slot, xf.vp_vec + 2), cb_vec(xf.vp_slot, xf.vp_vec + 3)) {
-                let vp_rows = [r0, r1, r2, r3];
+                let mut vp_rows = [r0, r1, r2, r3];
+                if !vp_rows.iter().flatten().all(|v| v.is_finite()) {
+                    // Bound CB holds NaNs at draw time (unbound/stale);
+                    // scan all buffers for finite rows at the same vec
+                    // offset that look like a view-projection.
+                    for d in data.values() {
+                        let o = xf.vp_vec * 16;
+                        if o + 64 > d.len() || d.len() > 65536 { continue; }
+                        let rows: [[f32; 4]; 4] = std::array::from_fn(|j|
+                            std::array::from_fn(|k| f32::from_le_bytes(
+                                d[o + j * 16 + 4 * k..o + j * 16 + 4 * k + 4]
+                                    .try_into().unwrap())));
+                        if rows.iter().flatten().all(|v| v.is_finite())
+                            && rows[3][2].abs() > 0.1 {
+                            vp_rows = rows;
+                            break;
+                        }
+                    }
+                }
                 // World rows per instance (identity when no world layout).
                 let mut world_rows: Vec<[[f32; 4]; 3]> = Vec::new();
                 let mut ok = true;
