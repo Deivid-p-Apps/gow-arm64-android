@@ -2030,6 +2030,11 @@ unsafe fn draw_geometry(c: &mut GowCpu, slot: usize, st: &CtxState,
                     if fed > 0 {
                         frame_stats().lock().unwrap().verts_fed += fed as u64;
                     }
+                    static FED_LOGGED: AtomicU64 = AtomicU64::new(0);
+                    if FED_LOGGED.fetch_add(1, Ordering::Relaxed) < 20 {
+                        crate::glog!("[gow.vk.native.d3d11] DXBC fed={fed} pts={} pts0={:?} scale={scale:?} offset={offset:?} vp0={:?} vp3={:?}",
+                            pts.len(), pts.first(), vp_rows[0], vp_rows[3]);
+                    }
                     drop(fv);
                     c.gpr.rax = S_OK; return;
                 }
