@@ -1871,9 +1871,13 @@ unsafe fn draw_geometry(c: &mut GowCpu, slot: usize, st: &CtxState,
             else if slot == 20 || slot == 21 {
                 (arg(c, 2) as usize).clamp(1, 4096)
             } else { 1 };
-        let inst_start = if let Some((_, s)) = indirect { s }
+        let inst_start_raw = if let Some((_, s)) = indirect { s }
             else if slot == 20 { arg(c, 5) as i64 }
             else if slot == 21 { arg(c, 4) as i64 } else { 0 };
+        // Stack-arg reads can return pointer garbage on some call paths;
+        // a real StartInstance is a small index into the instance buffer.
+        let inst_start = if (0..1_000_000).contains(&inst_start_raw) {
+            inst_start_raw } else { 0 };
         let xform = {
             let mut cache = vs_transform_cache().lock().unwrap();
             *cache.entry(st.vs).or_insert_with(|| {
