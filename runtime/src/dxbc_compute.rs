@@ -499,8 +499,10 @@ pub fn dispatch(prog: &Program, groups: [u32; 3], bind: &Bindings,
                 data: &mut HashMap<u64, Vec<u8>>,
                 counters: &mut HashMap<u64, u32>) -> Result<(u64, u64), String> {
     let tg = prog.thread_group;
-    let total = groups[0] as u64 * groups[1] as u64 * groups[2] as u64
-        * tg[0] as u64 * tg[1] as u64 * tg[2] as u64;
+    let total = (groups[0] as u64).checked_mul(groups[1] as u64)
+        .and_then(|v| v.checked_mul(groups[2] as u64))
+        .and_then(|v| v.checked_mul(tg[0] as u64 * tg[1] as u64 * tg[2] as u64))
+        .unwrap_or(u64::MAX);
     if total > 4_000_000 {
         return Err(format!("dispatch too large: {total} threads"));
     }
