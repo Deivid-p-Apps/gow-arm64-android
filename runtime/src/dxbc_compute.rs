@@ -570,7 +570,7 @@ fn run_thread(th: &mut Thread, bind: &Bindings,
         steps += 1;
         static CAP: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
         if steps > *CAP.get_or_init(|| std::env::var("GOW_CS_STEP_CAP").ok()
-                .and_then(|v| v.parse().ok()).unwrap_or(20_000_000)) {
+                .and_then(|v| v.parse().ok()).unwrap_or(2_000_000)) {
             return Err(format!("step cap pc={pc} op={} tid={:?}", prog.instrs[pc].op, th.tid));
         }
         let ins = &prog.instrs[pc];
